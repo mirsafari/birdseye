@@ -130,15 +130,17 @@ func Atan(x float64) float64 {
 // the last place.
 func atanTaylor(t float64) float64 {
 	z := float64(t * t)
-	p := 1.0 / 29
-	for k := 13; k >= 1; k-- {
-		c := 1 / float64(2*k+1)
-		if k%2 == 1 {
-			c = -c
-		}
+	p := atanCoefficients[0]
+	for _, c := range atanCoefficients[1:] {
 		p = float64(p*z) + c
 	}
 	return t + float64(float64(t*z)*p)
+}
+
+// atanCoefficients are the series' (-1)^k/(2k+1), from k = 14 down to 1.
+var atanCoefficients = [...]float64{
+	1.0 / 29, -1.0 / 27, 1.0 / 25, -1.0 / 23, 1.0 / 21, -1.0 / 19, 1.0 / 17,
+	-1.0 / 15, 1.0 / 13, -1.0 / 11, 1.0 / 9, -1.0 / 7, 1.0 / 5, -1.0 / 3,
 }
 
 // Atan2 is the angle of (x, y) from the positive x axis, in radians, in
@@ -186,13 +188,19 @@ func Log(x float64) float64 {
 	// in the last place.
 	s := (f - 1) / (f + 1)
 	z := float64(s * s)
-	p := 1.0 / 25
-	for k := 11; k >= 0; k-- {
-		p = float64(p*z) + 1/float64(2*k+1)
+	p := logCoefficients[0]
+	for _, c := range logCoefficients[1:] {
+		p = float64(p*z) + c
 	}
 	logf := float64(2 * s * p)
 	fe := float64(e)
 	return float64(fe*ln2hi) + (float64(fe*ln2lo) + logf)
+}
+
+// logCoefficients are the series' 1/(2k+1), from k = 12 down to 0.
+var logCoefficients = [...]float64{
+	1.0 / 25, 1.0 / 23, 1.0 / 21, 1.0 / 19, 1.0 / 17, 1.0 / 15, 1.0 / 13,
+	1.0 / 11, 1.0 / 9, 1.0 / 7, 1.0 / 5, 1.0 / 3, 1,
 }
 
 // Hypot is √(x²+y²), for x and y far from overflow.
