@@ -328,11 +328,14 @@ func clipPolygon[P point | tpoint](pts []P, n int, in func(k int, p P) bool, cro
 
 // pieces collects what clipping leaves of a line: the parts of its
 // segments that survive, joined into a piece for as long as each starts
-// where the one before it ended.
+// where the one before it ended. The piece being collected grows in one
+// buffer, reused from piece to piece, and each piece is kept as a copy
+// of its own length: a piece sized for the rest of the line, as it was,
+// made a line that leaves and re-enters the window N times cost N² points
+// (a gigabyte for a road of 16,000 points zigzagging over a tile's side).
 type pieces[P point | tpoint] struct {
-	out  [][]P
-	cur  []P
-	left int // the points of the line not yet looked at, the most a new piece can take
+	out [][]P
+	cur []P
 }
 
 // add takes the part from a to b of the line's next segment. cutShort
@@ -340,7 +343,7 @@ type pieces[P point | tpoint] struct {
 func (c *pieces[P]) add(a, b P, cutShort bool) {
 	if len(c.cur) == 0 || c.cur[len(c.cur)-1] != a {
 		c.gap()
-		c.cur = append(make([]P, 0, c.left+1), a)
+		c.cur = append(c.cur, a)
 	}
 	c.cur = append(c.cur, b)
 	if cutShort {
@@ -352,9 +355,9 @@ func (c *pieces[P]) add(a, b P, cutShort bool) {
 // survives; a piece is at least one part.
 func (c *pieces[P]) gap() {
 	if len(c.cur) > 1 {
-		c.out = append(c.out, c.cur)
+		c.out = append(c.out, slices.Clone(c.cur))
 	}
-	c.cur = nil
+	c.cur = c.cur[:0]
 }
 
 // done is the pieces collected.
@@ -368,7 +371,6 @@ func (c *pieces[P]) done() [][]P {
 func clipLineRect(pts []tpoint, size float64) [][]tpoint {
 	var kept pieces[tpoint]
 	for i := 0; i+1 < len(pts); i++ {
-		kept.left = len(pts) - i - 1
 		a, b := pts[i], pts[i+1]
 		t0, t1, ok := liangBarsky(a, b, size)
 		if !ok {
@@ -415,7 +417,6 @@ func clipLineCircle(pts []point, radius float64) [][]point {
 	var kept pieces[point]
 	r2 := radius * radius
 	for i := 0; i+1 < len(pts); i++ {
-		kept.left = len(pts) - i - 1
 		a, b := pts[i], pts[i+1]
 		dx, dy := b.x-a.x, b.y-a.y
 		A := dx*dx + dy*dy

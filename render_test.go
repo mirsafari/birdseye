@@ -460,6 +460,90 @@ func TestAClippedLineComesBackInItsPieces(t *testing.T) {
 	}
 }
 
+// TestALineThatLeavesAndReentersCostsWhatItKeeps: a line that crosses
+// the window's edge again and again comes back in as many pieces, each
+// kept at its own length. Each piece was sized for the rest of the line,
+// so a road of 16,000 points zigzagging over a tile's side allocated a
+// gigabyte (N²/4 points), and so did one over the disc's circle.
+func TestALineThatLeavesAndReentersCostsWhatItKeeps(t *testing.T) {
+	const n = 16000
+	over, across := make([]tpoint, n), make([]point, n)
+	for i := range n {
+		over[i], across[i] = tpoint{-10, 100}, point{195, 0}
+		if i%2 == 1 {
+			over[i], across[i] = tpoint{10, 100}, point{205, 0}
+		}
+	}
+	var rect [][]tpoint
+	if mb := allocatedMB(func() { rect = clipLineRect(over, 4096) }); mb > 8 {
+		t.Errorf("clipping a line of %d points over the square's side allocated %.0f MB", n, mb)
+	}
+	var circle [][]point
+	if mb := allocatedMB(func() { circle = clipLineCircle(across, 200) }); mb > 8 {
+		t.Errorf("clipping a line of %d points across the circle allocated %.0f MB", n, mb)
+	}
+	if len(rect) != n/2 || len(circle) != n/2 {
+		t.Fatalf("%d and %d pieces, want %d each", len(rect), len(circle), n/2)
+	}
+	for _, p := range circle {
+		if len(p) > 3 || cap(p) > 4 {
+			t.Fatalf("a piece of %d points kept with room for %d", len(p), cap(p))
+		}
+	}
+
+	// The whole drawing: one such road in a tile of a hundred and some
+	// bytes, by the pin near the tile's west side.
+	geometry := []uint32{1 | 1<<3, zz(-10), zz(100), 2 | uint32(n-1)<<3}
+	for i := 1; i < n; i++ {
+		geometry = append(geometry, zz(20*int32(1-2*((i+1)%2))), 0)
+	}
+	tile := gzipTile(pb{}.uint(15, 2).bytes(1, []byte("transportation")).uint(5, 4096).
+		bytes(3, []byte("class")).bytes(4, pb{}.bytes(1, []byte("minor"))).
+		bytes(2, pb{}.packed(2, 0, 0).uint(3, uint64(geomLine)).packed(4, geometry...)))
+	src := tilesFunc(func(_ context.Context, z, x, y int) ([]byte, error) {
+		if x == 8900 && y == 5900 {
+			return tile, nil
+		}
+		return nil, fs.ErrNotExist
+	})
+	var err error
+	mb := allocatedMB(func() {
+		_, err = RenderWith(t.Context(), src, pinAt(8900, 5900, 500, 100), Options{DrawSparse: true})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mb > 64 {
+		t.Errorf("drawing a road of %d points in a tile of %d bytes allocated %.0f MB", n, len(tile), mb)
+	}
+}
+
+// allocatedMB is how many megabytes f allocates.
+func allocatedMB(f func()) float64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return float64(after.TotalAlloc-before.TotalAlloc) / 1e6
+}
+
+// gzipTile is a tile of one layer, gzipped as the archives store tiles.
+func gzipTile(layer pb) []byte {
+	var packed bytes.Buffer
+	zw := gzip.NewWriter(&packed)
+	_, _ = zw.Write(pb{}.bytes(3, layer))
+	_ = zw.Close()
+	return packed.Bytes()
+}
+
+// pinAt is the pin at (ux, uy) in the units of tile (x, y) at Zoom.
+func pinAt(x, y int, ux, uy float64) Pin {
+	n := float64(int(1) << Zoom)
+	wx, wy := (float64(x)+ux/4096)/n, (float64(y)+uy/4096)/n
+	return Pin{Lat: math.Atan(math.Sinh(math.Pi*(1-2*wy))) * 180 / math.Pi, Lng: wx*360 - 180}
+}
+
 // TestARingInsideItsTileIsWhatClippingWouldLeave: clipRect does not clip
 // a ring that stands inside the tile's square, and gives exactly what
 // clipping it gave, for every ring of every fixture tile. A ring that
@@ -1161,32 +1245,23 @@ func TestAHostileTileIsRefusedCheaply(t *testing.T) {
 		geometry = append(geometry, zz(1), 0, 0, zz(1), zz(-1), 0, 0, zz(-1))
 	}
 	geometry = append(geometry, 7|1<<3)
-	layerBytes := pb{}.uint(15, 2).bytes(1, []byte("building")).uint(5, 4096).
-		bytes(2, pb{}.uint(3, uint64(geomPolygon)).packed(4, geometry...))
-	var packed bytes.Buffer
-	zw := gzip.NewWriter(&packed)
-	_, _ = zw.Write(pb{}.bytes(3, layerBytes))
-	_ = zw.Close()
-	tile := packed.Bytes()
-	// The pin in the middle of the tile, on the footprint.
-	n := float64(int(1) << Zoom)
-	wx, wy := (8900+2000.0/4096)/n, (5900+2000.0/4096)/n
-	pin := Pin{Lat: math.Atan(math.Sinh(math.Pi*(1-2*wy))) * 180 / math.Pi, Lng: wx*360 - 180}
+	tile := gzipTile(pb{}.uint(15, 2).bytes(1, []byte("building")).uint(5, 4096).
+		bytes(2, pb{}.uint(3, uint64(geomPolygon)).packed(4, geometry...)))
 	src := tilesFunc(func(_ context.Context, z, x, y int) ([]byte, error) {
 		if x == 8900 && y == 5900 {
 			return tile, nil
 		}
 		return nil, fs.ErrNotExist
 	})
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	_, err := RenderWith(t.Context(), src, pin, Options{DrawSparse: true})
-	runtime.ReadMemStats(&after)
+	var err error
+	// The pin in the middle of the tile, on the footprint.
+	mb := allocatedMB(func() {
+		_, err = RenderWith(t.Context(), src, pinAt(8900, 5900, 2000, 2000), Options{DrawSparse: true})
+	})
 	if !errors.Is(err, ErrTooComplex) {
 		t.Fatalf("a tile of %d bytes lapping a square %d times: %v, want ErrTooComplex", len(tile), laps, err)
 	}
-	if mb := float64(after.TotalAlloc-before.TotalAlloc) / 1e6; mb > 32 {
+	if mb > 32 {
 		t.Errorf("refusing it allocated %.0f MB", mb)
 	}
 }
