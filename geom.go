@@ -118,9 +118,9 @@ func openRing(pts []tpoint) []tpoint {
 const sideEps = 1e-6
 
 // clipRect clips a ring in tile units to the square [0, size]² and marks
-// the edges that lie along the square's sides as cut. Most rings stand
-// wholly inside their tile: those are not clipped at all, which is where
-// a drawing spent a third of what it allocated.
+// the edges the clip made along the square's sides as cut. Most rings
+// stand wholly inside their tile: those are not clipped at all, which is
+// where a drawing spent a third of what it allocated.
 func clipRect(pts []tpoint, size float64) (out []tpoint, cut []bool) {
 	if !insideSquare(pts, size) {
 		return clipSides(pts, size)
@@ -146,10 +146,15 @@ func insideSquare(pts []tpoint, size float64) bool {
 }
 
 // clipSides is clipRect for a ring that crosses a side of the square
-// (Sutherland and Hodgman's algorithm, exact for a convex window). A
-// concave ring cut into several pieces comes back as one ring joined by
-// zero-width bridges along the side, which are cut edges too, so they
-// draw nothing.
+// (Sutherland and Hodgman's algorithm, exact for a convex window). The
+// edges it marks cut are the ones the clip made: along a side, from where
+// the ring left the square to where it came back in. A concave ring cut
+// into several pieces comes back as one ring joined by zero-width bridges
+// along the side, which are such edges too, so they draw nothing. An
+// edge of the ring's own that lies on a side is a wall the building has
+// there, as it is for a ring inside the square: every edge on a side was
+// a cut, so an L whose one wing crossed a side and whose other ended on
+// another side lost the wall at that end, in both tiles.
 func clipSides(pts []tpoint, size float64) (out []tpoint, cut []bool) {
 	in := func(k int, p tpoint) bool {
 		switch k {
@@ -181,36 +186,56 @@ func clipSides(pts []tpoint, size float64) (out []tpoint, cut []bool) {
 		}
 		return p
 	}
-	out = clipPolygon(pts, 4, in, cross)
-	out = dedupe(out)
+	// made[i] says the edge into poly[i], from the point before it, is
+	// one the clip made. The ring's own edges are not.
+	poly, made := pts, make([]bool, len(pts))
+	var bufs [2]struct {
+		pts  []tpoint
+		made []bool
+	}
+	for k := range 4 {
+		if len(poly) == 0 {
+			return nil, nil
+		}
+		dst := &bufs[k%2]
+		dst.pts, dst.made = dst.pts[:0], dst.made[:0]
+		m := len(poly)
+		for i, b := range poly {
+			a := poly[(i+m-1)%m]
+			switch ia, ib := in(k, a), in(k, b); {
+			case ia && ib:
+				dst.pts, dst.made = append(dst.pts, b), append(dst.made, made[i])
+			case ia && !ib: // leaving: the part of this edge up to the side
+				dst.pts, dst.made = append(dst.pts, cross(k, a, b)), append(dst.made, made[i])
+			case !ia && ib: // coming back: along the side from where it left, then the rest of this edge
+				dst.pts, dst.made = append(dst.pts, cross(k, a, b), b), append(dst.made, true, made[i])
+			}
+		}
+		poly, made = dst.pts, dst.made
+	}
+	// Repeated points go, as dedupe drops them: the edge into a repeated
+	// point has no length, and the one after it keeps its own mark.
+	out = make([]tpoint, 0, len(poly))
+	into := make([]bool, 0, len(poly)) // into[i]: the edge into out[i] was made
+	for i, p := range poly {
+		if i > 0 && p == out[len(out)-1] {
+			continue
+		}
+		out, into = append(out, p), append(into, made[i])
+	}
+	for len(out) > 1 && out[0] == out[len(out)-1] {
+		into[0] = into[len(into)-1] // the last edge now runs into the first point
+		out, into = out[:len(out)-1], into[:len(into)-1]
+	}
 	// What is left of a footprint that only touches the square, a line
 	// along its side, is nothing.
 	if len(out) < 3 || math.Abs(area(out)) < sideEps {
 		return nil, nil
 	}
-	onSide := func(p tpoint, s int) bool {
-		switch s {
-		case 1:
-			return math.Abs(p.x) < sideEps
-		case 2:
-			return math.Abs(p.x-size) < sideEps
-		case 3:
-			return math.Abs(p.y) < sideEps
-		case 4:
-			return math.Abs(p.y-size) < sideEps
-		}
-		return false
-	}
-	cut = make([]bool, len(out))
 	n := len(out)
-	for i := range out {
-		a, b := out[i], out[(i+1)%n]
-		for s := 1; s <= 4; s++ {
-			if onSide(a, s) && onSide(b, s) {
-				cut[i] = true
-				break
-			}
-		}
+	cut = make([]bool, n)
+	for i := range cut {
+		cut[i] = into[(i+1)%n]
 	}
 	return out, cut
 }

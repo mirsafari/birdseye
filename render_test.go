@@ -430,6 +430,21 @@ func TestClipRectMarksTheTileEdgeAsCut(t *testing.T) {
 	if pts2, _ := clipRect([]tpoint{{5000, 100}, {5100, 100}, {5100, 200}}, 4096); pts2 != nil {
 		t.Fatalf("a ring outside the tile survived: %v", pts2)
 	}
+
+	// An L whose one wing crosses the east side and whose other ends on
+	// the south side: the edge the clip makes on the east side is cut,
+	// the L's own wall on the south side is a wall. Every edge on a side
+	// was cut, so that wall was drawn in neither tile.
+	pts, cut = clipRect([]tpoint{{4000, 3000}, {4200, 3000}, {4200, 3100}, {4050, 3100}, {4050, 4096}, {4000, 4096}}, 4096)
+	for i, c := range cut {
+		a, b := pts[i], pts[(i+1)%len(pts)]
+		if east := a.x == 4096 && b.x == 4096; c != east {
+			t.Errorf("edge %v-%v: cut %v, want %v", a, b, c, east)
+		}
+	}
+	if len(cut) != 6 {
+		t.Errorf("the L clips to %v", pts)
+	}
 }
 
 // TestAClippedLineComesBackInItsPieces: a line that leaves the window and
