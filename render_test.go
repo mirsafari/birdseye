@@ -927,7 +927,7 @@ func edgeScene(t *testing.T) scene {
 	if err := sc.add(fr, east, tile(0), 460); err != nil {
 		t.Fatal(err)
 	}
-	if err := joinParts(t.Context(), sc.prisms, fr); err != nil {
+	if _, err := joinParts(t.Context(), sc.prisms, fr); err != nil {
 		t.Fatal(err)
 	}
 	evenHeights(sc.prisms)
@@ -980,7 +980,7 @@ func TestTheSidesOfACutBuildingAreOneHeight(t *testing.T) {
 	if w.z1 != 11 || e.z1 != 9.5 || !w.guessed || !e.guessed {
 		t.Fatalf("the tiles guess %v and %v m, want 11 and 9.5: the test shows nothing", w.z1, e.z1)
 	}
-	if err := joinParts(t.Context(), sc.prisms, fr); err != nil {
+	if _, err := joinParts(t.Context(), sc.prisms, fr); err != nil {
 		t.Fatal(err)
 	}
 	evenHeights(sc.prisms)
@@ -1116,11 +1116,23 @@ func TestAFootprintCutByATileEdgeIsOneBuilding(t *testing.T) {
 	}
 }
 
-func TestSharesCutTellsAFootprintFromItsNeighbour(t *testing.T) {
+// TestACutJoinsTheOtherHalfNotItsNeighbour: two footprints on either side
+// of a tile edge are one building when the cut edge of one covers at least
+// half of the other's; a neighbour whose party wall ends on the tile edge
+// meets the cut at a point, or overlaps it by a tile unit of rounding.
+func TestACutJoinsTheOtherHalfNotItsNeighbour(t *testing.T) {
 	half := func(x0, x1, y0, y1 float64, cut int) ring {
 		r := ring{pts: []point{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}, cut: make([]bool, 4)}
 		r.cut[cut] = true
 		return r
+	}
+	fr := newFrame(Pin{45, 16})
+	joined := func(a, b ring) bool {
+		pa, pb := &prism{outer: a, z1: 9}, &prism{outer: b, z1: 9}
+		if _, err := joinParts(t.Context(), []*prism{pa, pb}, fr); err != nil {
+			t.Fatal(err)
+		}
+		return pa.whole() == pb.whole()
 	}
 	west := half(-10, 0, 0, 10, 1) // its east edge is the cut
 	cases := []struct {
@@ -1135,13 +1147,55 @@ func TestSharesCutTellsAFootprintFromItsNeighbour(t *testing.T) {
 		{"a building along the same line further on", half(0, 10, 40, 50, 3), false},
 	}
 	for _, c := range cases {
-		if got := sharesCut(west, c.other); got != c.want {
-			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		if got := joined(west, c.other); got != c.want {
+			t.Errorf("%s: joined %v, want %v", c.name, got, c.want)
 		}
-		if got := sharesCut(c.other, west); got != c.want {
-			t.Errorf("%s, the other way round: %v, want %v", c.name, got, c.want)
+		if got := joined(c.other, west); got != c.want {
+			t.Errorf("%s, the other way round: joined %v, want %v", c.name, got, c.want)
+		}
+		if got := sharesCut(west, c.other); got != c.want {
+			t.Errorf("%s: the reference says %v, want %v", c.name, got, c.want)
 		}
 	}
+}
+
+// sharesCut is what joinParts decided pair by pair until it compared only
+// overlapping cut edges, kept as the reference it must agree with: the
+// rings are parts of one footprint cut by a tile edge when a cut edge of
+// each lies on the same line (a tile edge runs east or north) and one
+// covers at least half of the other.
+func sharesCut(a, b ring) bool {
+	const eps = cutEps
+	span := func(a0, a1, b0, b1 float64) (over, shorter float64) {
+		a0, a1 = min(a0, a1), max(a0, a1)
+		b0, b1 = min(b0, b1), max(b0, b1)
+		return min(a1, b1) - max(a0, b0), min(a1-a0, b1-b0)
+	}
+	covers := func(over, shorter float64) bool { return shorter > eps && over >= shorter/2 }
+	na, nb := len(a.pts), len(b.pts)
+	for i, p := range a.pts {
+		if !a.cut[i] {
+			continue
+		}
+		q := a.pts[(i+1)%na]
+		for j, r := range b.pts {
+			if !b.cut[j] {
+				continue
+			}
+			s := b.pts[(j+1)%nb]
+			switch {
+			case math.Abs(p.x-q.x) < eps && math.Abs(r.x-s.x) < eps && math.Abs(p.x-r.x) < eps: // both along one north-south edge
+				if covers(span(p.y, q.y, r.y, s.y)) {
+					return true
+				}
+			case math.Abs(p.y-q.y) < eps && math.Abs(r.y-s.y) < eps && math.Abs(p.y-r.y) < eps: // both along one east-west edge
+				if covers(span(p.x, q.x, r.x, s.x)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // TestABuildingDoesNotRunOnBehindTheCamera: a hall whose centre is in the
@@ -1552,14 +1606,38 @@ func TestJoiningAndOrderingAreBounded(t *testing.T) {
 	}
 	done, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := joinParts(done, along(maxCutPrisms), fr); !errors.Is(err, context.Canceled) {
+	if _, err := joinParts(done, along(maxCutPrisms), fr); !errors.Is(err, context.Canceled) {
 		t.Errorf("joining with a context done: %v", err)
 	}
-	if err := joinParts(t.Context(), along(maxCutPrisms+1), fr); !errors.Is(err, ErrTooComplex) {
+	if _, err := joinParts(t.Context(), along(maxCutPrisms+1), fr); !errors.Is(err, ErrTooComplex) {
 		t.Errorf("joining %d footprints on tile edges: %v, want ErrTooComplex", maxCutPrisms+1, err)
 	}
-	if err := joinParts(t.Context(), along(100), fr); err != nil {
+	if _, err := joinParts(t.Context(), along(100), fr); err != nil {
 		t.Errorf("joining a hundred: %v", err)
+	}
+
+	// Cut edges that all overlap, of footprints of as many heights: every
+	// pair is a step, and none joins.
+	heights := func(n int) []*prism {
+		out := along(n)
+		for i, p := range out {
+			p.z1 += float64(i)
+		}
+		return out
+	}
+	if _, err := joinParts(done, heights(2000), fr); !errors.Is(err, context.Canceled) {
+		t.Errorf("joining footprints of many heights with a context done: %v", err)
+	}
+	if steps, err := joinParts(t.Context(), heights(2000), fr); !errors.Is(err, ErrTooComplex) || steps > maxJoinSteps+1 {
+		t.Errorf("joining 2,000 footprints of as many heights along one tile edge: %v after %d steps, want ErrTooComplex", err, steps)
+	}
+	// Two footprints whose 20,000 cut edges each interleave along one tile
+	// edge, touching end to end: no cut edge overlaps another, so there
+	// is nothing to compare. Comparing every cut edge of the one with
+	// every cut edge of the other was 400 million comparisons.
+	a, b := comb(20000, 0), comb(20000, 1)
+	if steps, err := joinParts(t.Context(), []*prism{a, b}, fr); err != nil || steps != 0 || a.whole() == b.whole() {
+		t.Errorf("two interleaved combs: %d steps, %v, joined %v", steps, err, a.whole() == b.whole())
 	}
 
 	column := func(n int) []*prism { // n footprints north of the camera, one behind another
@@ -1575,6 +1653,113 @@ func TestJoiningAndOrderingAreBounded(t *testing.T) {
 	}
 	if _, err := order(t.Context(), column(3000), foot); !errors.Is(err, ErrTooComplex) {
 		t.Errorf("ordering %d footprints in one line: %v, want ErrTooComplex", 3000, err)
+	}
+}
+
+// comb is a footprint of the given teeth west of x = 110 m whose cut
+// edges, one a tooth, lie along x = 110 at [2k+offset, 2k+offset+0.8].
+func comb(teeth int, offset float64) *prism {
+	var r ring
+	for k := range teeth {
+		y := 2*float64(k) + offset
+		r.pts = append(r.pts, point{110, y}, point{110, y + 0.8}, point{100, y + 0.8}, point{100, y + 2})
+		r.cut = append(r.cut, true, false, false, false)
+	}
+	r.pts = append(r.pts, point{90, 2*float64(teeth) + offset}, point{90, offset})
+	r.cut = append(r.cut, false, false)
+	return &prism{outer: r, z1: 9, guessed: true}
+}
+
+// TestHostileCutsAreDrawnInTime: two tiles of 2.4 KB gzipped hold a
+// footprint each whose cut edges, 43,000 of them, interleave along the
+// tile edge between them. Comparing every cut edge of the one with every
+// cut edge of the other took 8.6 seconds, as one step whatever the
+// context said. Now only overlapping cut edges are compared (each
+// footprint's own, 21 deep), each comparison a step that counts against
+// maxJoinSteps and the context.
+func TestHostileCutsAreDrawnInTime(t *testing.T) {
+	const passes = 21
+	// combRing is a ring of passes runs of teeth over the tile's side at
+	// x = side, one tooth every two units from y = yoff, the teeth
+	// pointing out of the tile (dir) and the ring closed inside it.
+	combRing := func(side, dir, yoff float64) []uint32 {
+		in, out := side-2*dir, side+2*dir
+		var pts [][2]int32
+		for p := range passes {
+			for i := range 2047 {
+				k := i
+				if p%2 == 1 {
+					k = 2046 - i
+				}
+				y := 2*float64(k) + yoff
+				tooth := [][2]float64{{in, y}, {out, y}, {out, y + 1}, {in, y + 1}}
+				if p%2 == 1 {
+					slices.Reverse(tooth)
+				}
+				for _, q := range tooth {
+					pts = append(pts, [2]int32{int32(q[0]), int32(q[1])})
+				}
+			}
+		}
+		back := int32(side - 96*dir)
+		pts = append(pts, [2]int32{back, pts[len(pts)-1][1]}, [2]int32{back, int32(yoff)})
+		tp := make([]tpoint, len(pts))
+		for i, q := range pts {
+			tp[i] = tpoint{float64(q[0]), float64(q[1])}
+		}
+		if area(tp) < 0 {
+			slices.Reverse(pts)
+		}
+		g := []uint32{1 | 1<<3, zz(pts[0][0]), zz(pts[0][1]), 2 | uint32(len(pts)-1)<<3}
+		for i := 1; i < len(pts); i++ {
+			g = append(g, zz(pts[i][0]-pts[i-1][0]), zz(pts[i][1]-pts[i-1][1]))
+		}
+		return append(g, 7|1<<3)
+	}
+	building := func(g []uint32) []byte {
+		return gzipTile(pb{}.uint(15, 2).bytes(1, []byte("building")).uint(5, 4096).
+			bytes(2, pb{}.uint(3, uint64(geomPolygon)).packed(4, g...)))
+	}
+	west, east := building(combRing(4096, 1, 0)), building(combRing(0, -1, 1))
+	src := tilesFunc(func(_ context.Context, z, x, y int) ([]byte, error) {
+		switch {
+		case x == 8900 && y == 5900:
+			return west, nil
+		case x == 8901 && y == 5900:
+			return east, nil
+		}
+		return nil, fs.ErrNotExist
+	})
+	pin := pinAt(8901, 5900, 0, 2048)
+	sc, _, err := loadScene(t.Context(), src, pin, MaxRadius+reachMargin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cuts := 0
+	for _, p := range sc.prisms {
+		p.of = nil
+		for _, c := range p.outer.cut {
+			if c {
+				cuts++
+			}
+		}
+	}
+	done, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := joinParts(done, sc.prisms, newFrame(pin)); !errors.Is(err, context.Canceled) {
+		t.Errorf("joining them with a context done: %v", err)
+	}
+	for _, p := range sc.prisms {
+		p.of = nil
+	}
+	if steps, err := joinParts(t.Context(), sc.prisms, newFrame(pin)); err != nil || steps > maxJoinSteps || cuts < 80000 {
+		t.Errorf("%d footprints with %d cut edges: %d steps, %v", len(sc.prisms), cuts, steps, err)
+	}
+	if len(sc.prisms) != 2 || sc.prisms[0].whole() == sc.prisms[1].whole() {
+		t.Errorf("%d footprints, joined %v: want the two combs apart", len(sc.prisms), sc.prisms[0].whole() == sc.prisms[len(sc.prisms)-1].whole())
+	}
+	if _, err := RenderWith(t.Context(), src, pin, Options{DrawSparse: true}); err != nil {
+		t.Error(err)
 	}
 }
 

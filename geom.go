@@ -80,46 +80,6 @@ func (r ring) northOf(y float64) (out ring, ok bool) {
 // metres: the two tiles place their shared edge a few nanometres apart.
 const cutEps = 1e-3
 
-// sharesCut reports whether the two rings are parts of one footprint cut
-// by a tile edge: a cut edge of each lies on the same line (a tile edge
-// runs east or north) and one covers at least half of the other. Parts of
-// one footprint cover each other's cut but for a tile unit of rounding;
-// neighbours whose shared wall ends on the tile edge overlap by that
-// rounding at most.
-func sharesCut(a, b ring) bool {
-	const eps = cutEps
-	span := func(a0, a1, b0, b1 float64) (over, shorter float64) {
-		a0, a1 = min(a0, a1), max(a0, a1)
-		b0, b1 = min(b0, b1), max(b0, b1)
-		return min(a1, b1) - max(a0, b0), min(a1-a0, b1-b0)
-	}
-	covers := func(over, shorter float64) bool { return shorter > eps && over >= shorter/2 }
-	na, nb := len(a.pts), len(b.pts)
-	for i, p := range a.pts {
-		if !a.cut[i] {
-			continue
-		}
-		q := a.pts[(i+1)%na]
-		for j, r := range b.pts {
-			if !b.cut[j] {
-				continue
-			}
-			s := b.pts[(j+1)%nb]
-			switch {
-			case math.Abs(p.x-q.x) < eps && math.Abs(r.x-s.x) < eps && math.Abs(p.x-r.x) < eps: // both along one north-south edge
-				if covers(span(p.y, q.y, r.y, s.y)) {
-					return true
-				}
-			case math.Abs(p.y-q.y) < eps && math.Abs(r.y-s.y) < eps && math.Abs(p.y-r.y) < eps: // both along one east-west edge
-				if covers(span(p.x, q.x, r.x, s.x)) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 // contains reports whether p lies inside the ring (even-odd).
 func contains(pts []point, p point) bool {
 	in := false
