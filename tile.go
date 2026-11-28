@@ -63,7 +63,7 @@ func (t fsTiles) Tile(ctx context.Context, z, x, y int) ([]byte, error) {
 	var buf bytes.Buffer
 	if info, err := f.Stat(); err == nil {
 		if info.Size() > maxTileBytes {
-			return nil, fmt.Errorf("birdseye: tile file %s of %d bytes, more than %d", name, info.Size(), maxTileBytes)
+			return nil, &fs.PathError{Op: "read", Path: name, Err: fmt.Errorf("%d bytes, more than %d", info.Size(), maxTileBytes)}
 		}
 		buf.Grow(int(info.Size()) + bytes.MinRead)
 	}
@@ -71,7 +71,7 @@ func (t fsTiles) Tile(ctx context.Context, z, x, y int) ([]byte, error) {
 		return nil, err
 	}
 	if buf.Len() > maxTileBytes {
-		return nil, fmt.Errorf("birdseye: tile file %s: more than %d bytes", name, maxTileBytes)
+		return nil, &fs.PathError{Op: "read", Path: name, Err: fmt.Errorf("more than %d bytes", maxTileBytes)}
 	}
 	return buf.Bytes(), nil
 }

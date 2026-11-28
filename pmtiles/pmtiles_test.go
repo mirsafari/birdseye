@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -414,7 +415,11 @@ func TestReadsAreBoundedByTheArchive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Tile(t.Context(), 2, at[5][0], at[5][1]); err == nil || !strings.Contains(err.Error(), "more than") {
-		t.Errorf("a tile of more than %d bytes: %v", maxTileRead, err)
+	_, err = r.Tile(t.Context(), 2, at[5][0], at[5][1])
+	if want := fmt.Sprintf("pmtiles: a read of %d bytes, more than %d", maxTileRead+1, maxTileRead); err == nil || err.Error() != want {
+		t.Errorf("a tile of more than %d bytes: %v, want %q (the caller names the tile)", maxTileRead, err, want)
+	}
+	if _, err := r.Tile(t.Context(), 2, at[6][0], at[6][1]); err == nil || err.Error() != "pmtiles: no such tile: file does not exist" {
+		t.Errorf("a missing tile: %v", err)
 	}
 }

@@ -162,15 +162,15 @@ func loadScene(ctx context.Context, src Tiles, pin Pin, reach float64) (scene, i
 			continue
 		}
 		if err != nil {
-			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.src(), id.y, err)
+			return sc, found, tileError(id, err)
 		}
 		found++
 		ls, err := decodeTile(data, layers)
 		if err != nil {
-			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.src(), id.y, err)
+			return sc, found, tileError(id, err)
 		}
 		if err := sc.add(fr, id, ls, reach); err != nil {
-			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.src(), id.y, err)
+			return sc, found, tileError(id, err)
 		}
 	}
 	if _, err := joinParts(ctx, sc.prisms, fr); err != nil {
@@ -178,6 +178,19 @@ func loadScene(ctx context.Context, src Tiles, pin Pin, reach float64) (scene, i
 	}
 	evenHeights(sc.prisms)
 	return sc, found, nil
+}
+
+// tileError says which tile an error came from: after the error when the
+// tiles hold too much (ErrTooComplex, which names the package), before it
+// otherwise. The errors under it name no package or tile of their own, so
+// a message says each once: "birdseye: tile 14/8900/5900: malformed vector
+// tile", not "birdseye: tile 14/8900/5900: birdseye: malformed vector
+// tile".
+func tileError(id tileID, err error) error {
+	if errors.Is(err, ErrTooComplex) {
+		return fmt.Errorf("%w (tile %d/%d/%d)", err, Zoom, id.src(), id.y)
+	}
+	return fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.src(), id.y, err)
 }
 
 // joinParts finds the footprints a tile edge cut in two (each tile draws

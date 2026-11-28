@@ -1441,6 +1441,45 @@ func TestATileFileLargerThanAnyTileIsNotRead(t *testing.T) {
 	}
 }
 
+// TestErrorsSayEachThingOnce: an error from a tile named the package and
+// the tile once for each layer it passed through ("birdseye: tile
+// 14/8900/5900: birdseye: malformed vector tile"). Each now names them
+// once, ErrTooComplex first since it names the package itself.
+func TestErrorsSayEachThingOnce(t *testing.T) {
+	pin := pinAt(8900, 5900, 2000, 2000)
+	from := func(tile []byte) Tiles {
+		return tilesFunc(func(_ context.Context, z, x, y int) ([]byte, error) {
+			if x == 8900 && y == 5900 {
+				return tile, nil
+			}
+			return nil, fs.ErrNotExist
+		})
+	}
+	building := func(field int, n int) []byte {
+		l := pb{}.uint(15, 2).bytes(1, []byte("building")).uint(5, 4096)
+		for range n {
+			l = l.bytes(field, nil)
+		}
+		return gzipTile(l)
+	}
+	big := FSTiles(fstest.MapFS{"14-8900-5900.pbf": {Data: make([]byte, maxTileBytes+1)}})
+	for _, c := range []struct {
+		name string
+		src  Tiles
+		want string
+	}{
+		{"a malformed tile", from([]byte{0x1a, 0x05, 0x0a}), "birdseye: tile 14/8900/5900: malformed vector tile"},
+		{"a tile too large", big, "birdseye: tile 14/8900/5900: read 14-8900-5900.pbf: 8388609 bytes, more than 8388608"},
+		{"a layer too large", from(building(2, maxLayerFeatures+1)), ErrTooComplex.Error() +
+			`: layer "building" holds 65537 features, 0 keys and 0 values, more than 65536, 4096 or 65536 (tile 14/8900/5900)`},
+	} {
+		_, err := Render(t.Context(), c.src, pin)
+		if err == nil || err.Error() != c.want {
+			t.Errorf("%s: %v, want %q", c.name, err, c.want)
+		}
+	}
+}
+
 // TestAHostileTileIsRefusedCheaply: a tile of a few kilobytes of gzip can
 // hold a footprint that laps a one-unit square a million times. Drawing
 // it made 920 MB of copies and an 84 MB picture; the points a drawing

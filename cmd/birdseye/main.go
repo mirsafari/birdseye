@@ -149,7 +149,7 @@ func cut(args []string) error {
 				continue
 			}
 			if err != nil {
-				return err
+				return fmt.Errorf("tile %d/%d/%d: %w", t[0], t[1], t[2], err)
 			}
 			if err := os.WriteFile(filepath.Join(*out, fmt.Sprintf("%d-%d-%d.pbf", t[0], t[1], t[2])), data, 0o644); err != nil {
 				return err

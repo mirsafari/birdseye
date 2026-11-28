@@ -17,7 +17,7 @@ import (
 // renderer on the standard library. Only what the picture needs is
 // decoded; unknown fields are skipped.
 
-var errMalformed = errors.New("birdseye: malformed vector tile")
+var errMalformed = errors.New("malformed vector tile")
 
 // geomType is a feature's geometry type in the tile.
 type geomType uint8
@@ -240,13 +240,13 @@ const maxTileBytes = limits.TileBytes
 func gunzip(data []byte, limit int) ([]byte, error) {
 	if !unzip.Gzipped(data) {
 		if len(data) > limit {
-			return nil, fmt.Errorf("birdseye: tile of %d bytes, more than %d", len(data), limit)
+			return nil, fmt.Errorf("%d bytes, more than %d", len(data), limit)
 		}
 		return data, nil
 	}
 	out, err := unzip.Limited(data, int64(limit))
 	if err != nil {
-		return nil, fmt.Errorf("birdseye: gunzip tile: %w", err)
+		return nil, fmt.Errorf("gunzip: %w", err)
 	}
 	return out, nil
 }

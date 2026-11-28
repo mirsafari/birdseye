@@ -146,44 +146,43 @@ func (r *Reader) Header() Header { return r.header }
 // Tile reads one tile in XYZ numbering. A tile the archive does not hold
 // (or no archive could: a position off the zoom's grid) is an error that
 // is fs.ErrNotExist. The context is looked at before the archive is read;
-// a read under way is the io.ReaderAt's to finish.
+// a read under way is the io.ReaderAt's to finish. The errors do not name
+// the tile, which the caller has.
 func (r *Reader) Tile(ctx context.Context, z, x, y int) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if z < 0 || z > 31 || x < 0 || y < 0 || x >= 1<<z || y >= 1<<z {
-		return nil, notExist(z, x, y)
+		return nil, errNoTile
 	}
 	id := TileID(uint8(z), uint32(x), uint32(y))
 	dir := r.root
 	for range maxDepth {
 		e, ok := find(dir, id)
 		if !ok {
-			return nil, notExist(z, x, y)
+			return nil, errNoTile
 		}
 		if e.runLength > 0 {
 			at, err := within(r.header.DataOffset, e.offset)
 			if err != nil {
-				return nil, fmt.Errorf("pmtiles: tile %d/%d/%d: %w", z, x, y, err)
+				return nil, fmt.Errorf("pmtiles: %w", err)
 			}
 			data, err := r.read(at, uint64(e.length), maxTileRead)
 			if err != nil {
-				return nil, fmt.Errorf("pmtiles: tile %d/%d/%d: %w", z, x, y, err)
+				return nil, fmt.Errorf("pmtiles: %w", err)
 			}
 			return data, nil
 		}
 		var err error
 		if dir, err = r.leaf(e.offset, uint64(e.length)); err != nil {
-			return nil, fmt.Errorf("pmtiles: tile %d/%d/%d: %w", z, x, y, err)
+			return nil, fmt.Errorf("pmtiles: %w", err)
 		}
 	}
-	return nil, fmt.Errorf("pmtiles: tile %d/%d/%d: directories nested deeper than %d", z, x, y, maxDepth)
+	return nil, fmt.Errorf("pmtiles: directories nested deeper than %d", maxDepth)
 }
 
-// notExist is the error for a tile the archive does not hold.
-func notExist(z, x, y int) error {
-	return fmt.Errorf("pmtiles: tile %d/%d/%d: %w", z, x, y, fs.ErrNotExist)
-}
+// errNoTile is the error for a tile the archive does not hold.
+var errNoTile = fmt.Errorf("pmtiles: no such tile: %w", fs.ErrNotExist)
 
 // leaf is a leaf directory, read once.
 func (r *Reader) leaf(offset, length uint64) ([]entry, error) {
