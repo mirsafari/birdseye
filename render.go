@@ -34,11 +34,11 @@ const (
 
 	// WidestRadius is the widest Options.Radius drawn, in metres; a wider
 	// one is ErrTooWide. A drawing's time and size grow with the buildings
-	// in its disc: around central Zagreb, 730 of them at 400 m (21 ms, a
-	// 450 KB picture), 3,400 at 1,000 m (70 ms, 1.9 MB) and 22,000 at
-	// 3,000 m (half a second, 10 MB). No place's own radius is over
-	// MaxRadius; an app that takes a radius from outside checks it against
-	// this.
+	// in its disc: around central Zagreb, 81 of them at its own 150 m
+	// (12 ms, 4 MB allocated, a 59 KB picture), 716 at 400 m (25 ms, 5 MB,
+	// 447 KB) and 3,380 at 1,000 m (117 ms, 15 MB, 1.9 MB), on an Apple M5;
+	// some 22,000 at 3,000 m. No place's own radius is over MaxRadius; an
+	// app that takes a radius from outside checks it against this.
 	WidestRadius = 1000.0
 
 	// reachMargin is how far beyond the radius tiles are read, for the
