@@ -1023,6 +1023,30 @@ func TestARadiusTooWideIsRefused(t *testing.T) {
 	}
 }
 
+// TestARadiusTooNarrowIsRefused: a radius towards zero overflowed the
+// camera's focal length, and 5e-324 drew NaN and Inf into the paths. A
+// radius under NarrowestRadius is refused before a tile is read.
+func TestARadiusTooNarrowIsRefused(t *testing.T) {
+	pin := places[0].Pin
+	read := 0
+	counting := tilesFunc(func(ctx context.Context, z, x, y int) ([]byte, error) {
+		read++
+		return fixtures.Tile(ctx, z, x, y)
+	})
+	for _, radius := range []float64{5e-324, 1e-300, 1, NarrowestRadius - 0.1} {
+		if _, err := RenderWith(t.Context(), counting, pin, Options{Radius: radius, DrawSparse: true}); !errors.Is(err, ErrTooNarrow) {
+			t.Errorf("radius %v: %v, want ErrTooNarrow", radius, err)
+		}
+	}
+	if read != 0 {
+		t.Errorf("%d tiles were read for radii that are refused", read)
+	}
+	pic, err := RenderWith(t.Context(), counting, pin, Options{Radius: NarrowestRadius, DrawSparse: true})
+	if err != nil || pic.Radius != NarrowestRadius || bytes.Contains(pic.SVG, []byte("NaN")) || bytes.Contains(pic.SVG, []byte("Inf")) {
+		t.Errorf("the narrowest radius: drawn %v m around (%v)", pic.Radius, err)
+	}
+}
+
 // edgeScene is three buildings on the edge between two tiles, each cut in
 // two by it, as the two tiles carry them (each into its buffer), and a
 // pin in the first one's western half: the shop; a penthouse standing on

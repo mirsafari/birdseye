@@ -26,6 +26,12 @@ const (
 	MaxRadius = 400.0
 	BuiltArea = 25000.0
 
+	// NarrowestRadius is the narrowest Options.Radius drawn, in metres; a
+	// narrower one is ErrTooNarrow. Narrower, the disc holds part of one
+	// building, and towards zero the camera's focal length overflows: a
+	// radius of 5e-324 wrote NaN and Inf into the picture's paths.
+	NarrowestRadius = 50.0
+
 	// WidestRadius is the widest Options.Radius drawn, in metres; a wider
 	// one is ErrTooWide. A drawing's time and size grow with the buildings
 	// in its disc: around central Zagreb, 730 of them at 400 m (21 ms, a
@@ -46,6 +52,9 @@ var (
 	ErrNoTiles = errors.New("birdseye: no tiles cover the pin")
 	// ErrTooWide is an Options.Radius over WidestRadius.
 	ErrTooWide = errors.New("birdseye: the radius is too wide to draw")
+	// ErrTooNarrow is an Options.Radius under NarrowestRadius (and over
+	// zero, which is the place's own).
+	ErrTooNarrow = errors.New("birdseye: the radius is too narrow to draw")
 	// ErrTooSparse is a place with fewer than MinBuildings buildings in
 	// the disc: no picture, unless Options.DrawSparse asks for it.
 	ErrTooSparse = errors.New("birdseye: too few buildings around the pin")
@@ -58,8 +67,10 @@ var (
 
 // Options vary a picture; the zero value is the picture as designed.
 type Options struct {
-	// Radius in metres, up to WidestRadius; zero is the place's own
-	// (placeRadius). A wider one is ErrTooWide.
+	// Radius in metres, from NarrowestRadius to WidestRadius; zero (or
+	// less, or not a number) is the place's own (placeRadius). A narrower
+	// one is ErrTooNarrow and a wider one ErrTooWide: refused, not
+	// clamped, so a picture is always of the radius asked for.
 	Radius float64
 	// DrawSparse draws a place of fewer than MinBuildings buildings too,
 	// in place of ErrTooSparse, for a tool that looks at such pictures;
@@ -91,14 +102,18 @@ func Render(ctx context.Context, tiles Tiles, pin Pin) (Picture, error) {
 	return RenderWith(ctx, tiles, pin, Options{})
 }
 
-// RenderWith draws the picture with options.
+// RenderWith draws the picture with options. An Options.Radius out of its
+// bounds is ErrTooNarrow or ErrTooWide, before a tile is read.
 func RenderWith(ctx context.Context, tiles Tiles, pin Pin, opts Options) (Picture, error) {
 	if !pin.OnMap() {
 		return Picture{}, ErrNoTiles
 	}
 	radius := opts.Radius
-	if radius > WidestRadius {
+	switch {
+	case radius > WidestRadius:
 		return Picture{}, ErrTooWide
+	case radius > 0 && radius < NarrowestRadius:
+		return Picture{}, ErrTooNarrow
 	}
 	reach := MaxRadius + reachMargin
 	if radius > 0 {
