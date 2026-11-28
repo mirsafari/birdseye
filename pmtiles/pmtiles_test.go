@@ -8,6 +8,9 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -321,5 +324,97 @@ func TestOffsetsPastAnyArchiveAreRefused(t *testing.T) {
 		if _, err := r.Tile(t.Context(), 2, at[5][0], at[5][1]); err == nil {
 			t.Errorf("%s: a leaf directory read", c.name)
 		}
+	}
+}
+
+// padded is an archive followed by zeros up to size, which it tells as a
+// bytes.Reader does.
+type padded struct {
+	b    []byte
+	size int64
+}
+
+func (p padded) Size() int64 { return p.size }
+
+func (p padded) ReadAt(b []byte, off int64) (int, error) {
+	if off >= p.size {
+		return 0, io.EOF
+	}
+	n := 0
+	if off < int64(len(p.b)) {
+		n = copy(b, p.b[off:])
+	}
+	for i := n; i < len(b) && off+int64(i) < p.size; i++ {
+		b[i] = 0
+		n++
+	}
+	if n < len(b) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func allocatedMB(f func()) float64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return float64(after.TotalAlloc-before.TotalAlloc) / 1e6
+}
+
+// TestReadsAreBoundedByTheArchive: an entry's length was allocated before
+// the archive was read, up to 64 MB a tile, so a damaged entry made a
+// small archive allocate that much for each lookup. A length past the
+// archive's end is now refused before anything is allocated (or, from a
+// source that does not tell its size, costs what the archive holds), and
+// a tile of more than birdseye reads is refused whatever the archive.
+func TestReadsAreBoundedByTheArchive(t *testing.T) {
+	at := zoom2()
+	claim := func(length uint32) []byte {
+		return archive{root: []entry{{tileID: 5, offset: 0, length: length, runLength: 1}}, data: []byte("aaa"), tiles: CompressionNone}.bytes(t)
+	}
+	small := claim(7 << 20)
+	path := filepath.Join(t.TempDir(), "small.pmtiles")
+	if err := os.WriteFile(path, small, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	file, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	for _, c := range []struct {
+		name string
+		src  io.ReaderAt
+	}{{"bytes", bytes.NewReader(small)}, {"a source of no size", strictReaderAt(small)}} {
+		r, err := New(c.src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mb := allocatedMB(func() { _, err = r.Tile(t.Context(), 2, at[5][0], at[5][1]) })
+		if err == nil || mb > 1 {
+			t.Errorf("%s: a tile of 7 MB claimed in %d bytes: %v, %.1f MB allocated", c.name, len(small), err, mb)
+		}
+	}
+	mb := allocatedMB(func() { _, err = file.Tile(t.Context(), 2, at[5][0], at[5][1]) })
+	if err == nil || mb > 1 {
+		t.Errorf("a file: a tile of 7 MB claimed in %d bytes: %v, %.1f MB allocated", len(small), err, mb)
+	}
+
+	// An archive large enough to hold the tiles it claims.
+	r, err := New(padded{claim(7 << 20), 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tile, err := r.Tile(t.Context(), 2, at[5][0], at[5][1]); err != nil || len(tile) != 7<<20 {
+		t.Errorf("a tile of 7 MB the archive holds: %d bytes, %v", len(tile), err)
+	}
+	r, err = New(padded{claim(maxTileRead + 1), 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Tile(t.Context(), 2, at[5][0], at[5][1]); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("a tile of more than %d bytes: %v", maxTileRead, err)
 	}
 }

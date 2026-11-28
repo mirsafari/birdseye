@@ -12,7 +12,8 @@
 // the root directory and the leaf directories it has read in memory; tiles
 // are read when asked for, and come back as stored (gzipped for
 // Planetiler's archives, which birdseye reads as they are). A tile the
-// archive does not hold is an error that is fs.ErrNotExist.
+// archive does not hold is an error that is fs.ErrNotExist, and one of
+// more than 8 MB, which birdseye would refuse, is an error too.
 package pmtiles
 
 import (
@@ -29,6 +30,7 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/mirsafari/birdseye/internal/limits"
 	"github.com/mirsafari/birdseye/internal/unzip"
 )
 
@@ -77,9 +79,9 @@ const (
 	// the latest: the spec keeps the header and the root directory in the
 	// first 16 KiB, so an archive can be opened with one read.
 	rootWithin = 16384
-	// maxRead bounds one tile read, so a damaged length cannot ask for
-	// gigabytes.
-	maxRead = 64 << 20
+	// maxTileRead bounds one tile read, so a damaged length cannot ask
+	// for gigabytes: no more than birdseye reads of a tile.
+	maxTileRead = limits.TileBytes
 	// maxDirectoryBytes bounds a directory, packed and unpacked. A leaf
 	// of Croatia's archive unpacks to 23 KB at most (4,096 entries); a
 	// directory holds at most a quarter as many entries as bytes, each
@@ -102,6 +104,7 @@ var ErrNotPMTiles = errors.New("pmtiles: not a PMTiles v3 archive")
 // Reader reads tiles from an archive.
 type Reader struct {
 	src    io.ReaderAt
+	size   int64 // the archive's, or -1 when src does not tell (sizeOf)
 	header Header
 	root   []entry
 
@@ -113,8 +116,9 @@ type Reader struct {
 // New reads the archive's header and root directory. It refuses tile
 // compression other than none or gzip, which birdseye cannot read.
 func New(src io.ReaderAt) (*Reader, error) {
-	raw := make([]byte, headerLength)
-	if _, err := src.ReadAt(raw, 0); err != nil {
+	r := &Reader{src: src, size: sizeOf(src), leaves: map[uint64][]entry{}}
+	raw, err := r.read(0, headerLength, headerLength)
+	if err != nil {
 		return nil, fmt.Errorf("pmtiles: header: %w", err)
 	}
 	h, err := parseHeader(raw)
@@ -129,7 +133,7 @@ func New(src io.ReaderAt) (*Reader, error) {
 	if h.RootLength > rootWithin || h.RootOffset > rootWithin-h.RootLength {
 		return nil, fmt.Errorf("pmtiles: a root directory of %d bytes at %d does not end within the first %d bytes", h.RootLength, h.RootOffset, rootWithin)
 	}
-	r := &Reader{src: src, header: h, leaves: map[uint64][]entry{}}
+	r.header = h
 	if r.root, err = r.directory(h.RootOffset, h.RootLength); err != nil {
 		return nil, fmt.Errorf("pmtiles: root directory: %w", err)
 	}
@@ -162,7 +166,7 @@ func (r *Reader) Tile(ctx context.Context, z, x, y int) ([]byte, error) {
 			if err != nil {
 				return nil, fmt.Errorf("pmtiles: tile %d/%d/%d: %w", z, x, y, err)
 			}
-			data, err := r.read(at, uint64(e.length))
+			data, err := r.read(at, uint64(e.length), maxTileRead)
 			if err != nil {
 				return nil, fmt.Errorf("pmtiles: tile %d/%d/%d: %w", z, x, y, err)
 			}
@@ -224,7 +228,7 @@ func (r *Reader) directory(offset, length uint64) ([]entry, error) {
 	if length > maxDirectoryBytes {
 		return nil, fmt.Errorf("a directory of %d bytes, more than %d", length, maxDirectoryBytes)
 	}
-	raw, err := r.read(offset, length)
+	raw, err := r.read(offset, length, maxDirectoryBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -251,14 +255,33 @@ func within(base, offset uint64) (uint64, error) {
 	return at, nil
 }
 
-func (r *Reader) read(offset, length uint64) ([]byte, error) {
-	if length > maxRead {
-		return nil, fmt.Errorf("a read of %d bytes", length)
+// read reads length bytes at offset, at most limit of them. The bytes
+// are allocated only once the archive is known to hold them: a length a
+// damaged entry claims past the archive's end is refused before anything
+// is allocated, and from a source that does not tell its size the bytes
+// are read as they come, so they cost what the archive holds, not what
+// the entry claims.
+func (r *Reader) read(offset, length, limit uint64) ([]byte, error) {
+	if length > limit {
+		return nil, fmt.Errorf("a read of %d bytes, more than %d", length, limit)
 	}
 	// io.ReaderAt takes an int64, and a negative offset is one an
 	// io.ReaderAt need not expect: refused here, whatever src is.
 	if offset > math.MaxInt64-length {
 		return nil, fmt.Errorf("a read of %d bytes at %d, past any archive's end", length, offset)
+	}
+	if r.size >= 0 && offset+length > uint64(r.size) {
+		return nil, fmt.Errorf("a read of %d bytes at %d, past the archive's end at %d: %w", length, offset, r.size, io.ErrUnexpectedEOF)
+	}
+	if r.size < 0 {
+		buf, err := io.ReadAll(io.NewSectionReader(r.src, int64(offset), int64(length)))
+		if err == nil && uint64(len(buf)) < length {
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return nil, err
+		}
+		return buf, nil
 	}
 	buf := make([]byte, length)
 	n, err := r.src.ReadAt(buf, int64(offset))
@@ -269,6 +292,21 @@ func (r *Reader) read(offset, length uint64) ([]byte, error) {
 		err = io.ErrUnexpectedEOF
 	}
 	return nil, err
+}
+
+// sizeOf is the archive's size in bytes when src tells it, as a
+// bytes.Reader, strings.Reader, io.SectionReader or os.File does; -1
+// otherwise.
+func sizeOf(src io.ReaderAt) int64 {
+	switch s := src.(type) {
+	case interface{ Size() int64 }:
+		return s.Size()
+	case interface{ Stat() (fs.FileInfo, error) }:
+		if info, err := s.Stat(); err == nil && info.Mode().IsRegular() {
+			return info.Size()
+		}
+	}
+	return -1
 }
 
 // File is a Reader over an archive on disk.

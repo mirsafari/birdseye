@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/mirsafari/birdseye/internal/limits"
 	"github.com/mirsafari/birdseye/internal/unzip"
 )
 
@@ -231,12 +232,12 @@ func (f feature) bounds() (lo, hi tpoint, ok bool) {
 // the geometry's parameters and sint values are written.
 func zigzag(v uint64) int64 { return int64(v>>1) ^ -int64(v&1) }
 
-// maxTileBytes bounds a tile as it is stored and once unpacked: the
-// densest tile of Croatia's archive unpacks to 160 KB, so a few kilobytes
-// of gzip cannot ask for gigabytes. What a tile's bytes can then make the
-// drawing hold is bounded by the layer bounds (maxLayerFeatures) and
-// maxScenePoints.
-const maxTileBytes = 8 << 20
+// maxTileBytes bounds a tile as it is stored and once unpacked
+// (limits.TileBytes, which package pmtiles reads tiles within too), so a
+// few kilobytes of gzip cannot ask for gigabytes. What a tile's bytes can
+// then make the drawing hold is bounded by the layer bounds
+// (maxLayerFeatures) and maxScenePoints.
+const maxTileBytes = limits.TileBytes
 
 // gunzip unpacks data when it is gzipped and refuses more than limit
 // bytes of it, packed or not.
