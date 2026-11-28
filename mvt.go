@@ -234,7 +234,8 @@ func zigzag(v uint64) int64 { return int64(v>>1) ^ -int64(v&1) }
 // maxTileBytes bounds a tile as it is stored and once unpacked: the
 // densest tile of Croatia's archive unpacks to 160 KB, so a few kilobytes
 // of gzip cannot ask for gigabytes. What a tile's bytes can then make the
-// drawing hold is bounded by maxScenePoints.
+// drawing hold is bounded by the layer bounds (maxLayerFeatures) and
+// maxScenePoints.
 const maxTileBytes = 8 << 20
 
 // gunzip unpacks data when it is gzipped and refuses more than limit
@@ -288,14 +289,28 @@ func decodeTile(data []byte, wanted map[string]bool) (map[string]*layer, error) 
 	return layers, nil
 }
 
-// decodeLayer reads one layer; l is nil when the layer is not wanted.
+// A layer holds at most maxLayerFeatures features, maxLayerKeys keys and
+// maxLayerValues values; a layer that holds more is ErrTooComplex before
+// any of them is decoded. Croatia's archive holds at most 1,364 features
+// (landcover), 37 keys (waterway) and 148 values (building) in a layer.
+// Without a bound a feature of two bytes became 96 of them decoded: a
+// tile of 16 KB gzipped, 8 MB of empty features, allocated 933 MB.
+const (
+	maxLayerFeatures = 1 << 16
+	maxLayerKeys     = 1 << 12
+	maxLayerValues   = 1 << 16
+)
+
+// decodeLayer reads one layer; l is nil when the layer is not wanted. It
+// reads the layer twice: once for its name and how much it holds, so a
+// layer the picture does not read is decoded no further wherever its name
+// stands, and one past the bounds is refused; then for its keys, values
+// and features, each decoded once into a slice of its own size.
 func decodeLayer(data []byte, wanted map[string]bool) (string, *layer, error) {
 	var (
-		name     string
-		keys     []string
-		values   []any
-		features [][]byte
-		extent   = 4096.0
+		name       string
+		nf, nk, nv int
+		extent     = 4096.0
 	)
 	p := pbuf{b: data}
 	for !p.done() {
@@ -310,31 +325,6 @@ func decodeLayer(data []byte, wanted map[string]bool) (string, *layer, error) {
 				return "", nil, err
 			}
 			name = string(b)
-			if !wanted[name] {
-				return name, nil, nil
-			}
-		case num == 2 && wire == 2:
-			b, err := p.bytes()
-			if err != nil {
-				return "", nil, err
-			}
-			features = append(features, b)
-		case num == 3 && wire == 2:
-			b, err := p.bytes()
-			if err != nil {
-				return "", nil, err
-			}
-			keys = append(keys, string(b))
-		case num == 4 && wire == 2:
-			b, err := p.bytes()
-			if err != nil {
-				return "", nil, err
-			}
-			v, err := decodeValue(b)
-			if err != nil {
-				return "", nil, err
-			}
-			values = append(values, v)
 		case num == 5 && wire == 0:
 			v, err := p.varint()
 			if err != nil {
@@ -345,6 +335,14 @@ func decodeLayer(data []byte, wanted map[string]bool) (string, *layer, error) {
 			if err := p.skip(wire); err != nil {
 				return "", nil, err
 			}
+			switch {
+			case num == 2 && wire == 2:
+				nf++
+			case num == 3 && wire == 2:
+				nk++
+			case num == 4 && wire == 2:
+				nv++
+			}
 		}
 	}
 	if !wanted[name] {
@@ -353,13 +351,41 @@ func decodeLayer(data []byte, wanted map[string]bool) (string, *layer, error) {
 	if extent == 0 { // every position would divide by it
 		return "", nil, errMalformed
 	}
-	l := &layer{extent: extent, keys: keys, values: values, features: make([]feature, 0, len(features))}
-	for _, raw := range features {
-		f, err := decodeFeature(raw, l)
-		if err != nil {
-			return "", nil, err
+	if nf > maxLayerFeatures || nk > maxLayerKeys || nv > maxLayerValues {
+		return "", nil, fmt.Errorf("%w: layer %q holds %d features, %d keys and %d values, more than %d, %d or %d",
+			ErrTooComplex, name, nf, nk, nv, maxLayerFeatures, maxLayerKeys, maxLayerValues)
+	}
+	// The keys and values are as many as counted from the start, so a
+	// feature before them has its tags checked against all of them.
+	l := &layer{extent: extent, keys: make([]string, nk), values: make([]any, nv), features: make([]feature, 0, nf)}
+	nk, nv = 0, 0
+	p = pbuf{b: data}
+	for !p.done() {
+		// The first reading found every field whole: these cannot fail.
+		num, wire, _ := p.field()
+		if wire != 2 || num < 2 || num > 4 {
+			_ = p.skip(wire)
+			continue
 		}
-		l.features = append(l.features, f)
+		b, _ := p.bytes()
+		switch num {
+		case 2:
+			f, err := decodeFeature(b, l)
+			if err != nil {
+				return "", nil, err
+			}
+			l.features = append(l.features, f)
+		case 3:
+			l.keys[nk] = string(b)
+			nk++
+		case 4:
+			v, err := decodeValue(b)
+			if err != nil {
+				return "", nil, err
+			}
+			l.values[nv] = v
+			nv++
+		}
 	}
 	return name, l, nil
 }

@@ -1266,6 +1266,56 @@ func TestAHostileTileIsRefusedCheaply(t *testing.T) {
 	}
 }
 
+// TestALayerIsBoundedBeforeItIsDecoded: a tile of 16 KB gzipped held 8 MB
+// of empty building features, which decoding made 933 MB of (532 MB at
+// once). A layer that holds more features, keys or values than any map
+// does is refused before they are decoded, and a layer the picture does
+// not read is not decoded, wherever its name stands.
+func TestALayerIsBoundedBeforeItIsDecoded(t *testing.T) {
+	layerOf := func(name string, field int, n int, nameLast bool) pb {
+		l := pb{}.uint(15, 2).uint(5, 4096)
+		if !nameLast {
+			l = l.bytes(1, []byte(name))
+		}
+		for range n {
+			l = l.bytes(field, nil)
+		}
+		if nameLast {
+			l = l.bytes(1, []byte(name))
+		}
+		return l
+	}
+	empty := gzipTile(layerOf("building", 2, (8<<20)/2-16, false))
+	var err error
+	if mb := allocatedMB(func() { _, err = decodeTile(empty, layers) }); mb > 40 {
+		t.Errorf("refusing %d bytes of empty features allocated %.0f MB", len(empty), mb)
+	}
+	if !errors.Is(err, ErrTooComplex) {
+		t.Errorf("8 MB of empty features: %v, want ErrTooComplex", err)
+	}
+	src := tilesFunc(func(context.Context, int, int, int) ([]byte, error) { return empty, nil })
+	if _, err := Render(t.Context(), src, pinAt(8900, 5900, 2000, 2000)); !errors.Is(err, ErrTooComplex) {
+		t.Errorf("drawing over such tiles: %v, want ErrTooComplex", err)
+	}
+
+	for _, c := range []struct {
+		field, bound int
+	}{{2, maxLayerFeatures}, {3, maxLayerKeys}, {4, maxLayerValues}} {
+		if _, err := decodeTile(pb{}.bytes(3, layerOf("building", c.field, c.bound, false)), layers); err != nil {
+			t.Errorf("field %d: a layer at the bound: %v", c.field, err)
+		}
+		if _, err := decodeTile(pb{}.bytes(3, layerOf("building", c.field, c.bound+1, false)), layers); !errors.Is(err, ErrTooComplex) {
+			t.Errorf("field %d: a layer past the bound: %v, want ErrTooComplex", c.field, err)
+		}
+	}
+
+	// 8 MB of keys in a layer the picture does not read, named last.
+	keys := gzipTile(layerOf("poi", 3, (8<<20)/2-16, true))
+	if mb := allocatedMB(func() { _, err = decodeTile(keys, layers) }); err != nil || mb > 40 {
+		t.Errorf("a layer not read, named after 8 MB of keys: %v, %.0f MB allocated", err, mb)
+	}
+}
+
 func TestDecodeTileRefusesWhatCannotBeDrawn(t *testing.T) {
 	feature := pb{}.packed(2, 0, 0).uint(3, 3).packed(4, square(100, 200, 50)...)
 	layerOf := func(name string, extent uint64, feature pb) pb {
