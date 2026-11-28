@@ -10,9 +10,11 @@ import (
 )
 
 // order sorts the prisms back to front for the painter, and returns how
-// many cycles it had to break. Its pairs are bounded (maxOrderPairs) and
-// it looks at the context as it goes: prisms whose azimuths all overlap
-// make every pair one to look at.
+// many cycles it had to break. Its work is bounded (maxOrderWork) and it
+// looks at the context as it goes: prisms whose azimuths all overlap make
+// every pair one to look at, and a pair's rays cross every edge of both
+// footprints, so a footprint of many points makes each of its pairs
+// cost as much.
 //
 // Two prisms can only hide one another where their azimuths, seen from
 // the camera's foot, overlap. There three rays are cast along the ground
@@ -40,7 +42,7 @@ func order(ctx context.Context, prisms []*prism, foot point) (int, error) {
 
 	after := make([][]int, n) // after[i]: the prisms drawn after i
 	indeg := make([]int, n)
-	pairs := 0
+	work, looked := 0, 0
 	for k, i := range idx {
 		pi := prisms[i]
 		for _, j := range idx[k+1:] {
@@ -48,10 +50,11 @@ func order(ctx context.Context, prisms []*prism, foot point) (int, error) {
 			if pj.az0 >= pi.az1 {
 				break
 			}
-			if pairs++; pairs > maxOrderPairs {
-				return 0, fmt.Errorf("%w: more than %d pairs to order", ErrTooComplex, maxOrderPairs)
+			if work += len(pi.outer.pts) + len(pj.outer.pts); work > maxOrderWork {
+				return 0, fmt.Errorf("%w: more than %d footprint points to order", ErrTooComplex, maxOrderWork)
 			}
-			if pairs%checkEvery == 0 {
+			if work-looked >= orderCheckEvery {
+				looked = work
 				if err := ctx.Err(); err != nil {
 					return 0, err
 				}
@@ -126,9 +129,18 @@ func order(ctx context.Context, prisms []*prism, foot point) (int, error) {
 	return cycles, nil
 }
 
-// maxOrderPairs is the most pairs of prisms order looks at. The densest
-// drawing in Croatia (central Zagreb at WidestRadius) looks at 151,000.
-const maxOrderPairs = 1 << 22
+// maxOrderWork is the most work order does, counted as the points of the
+// two footprints of every pair it looks at (each pair casts three rays
+// across both). The drawing that does most in Croatia does 2.4 million
+// (central Zagreb at WidestRadius). While only the pairs were counted, a
+// hostile footprint of 400,000 points paired with 2,048 others took 2.9
+// seconds past a 50 ms deadline, and below 1,024 pairs the context was
+// never looked at.
+const maxOrderWork = 1 << 25
+
+// orderCheckEvery is how much of order's work goes between two looks at
+// the context: some tens of microseconds.
+const orderCheckEvery = 1 << 14
 
 // rayHit is the ground distance from the foot at which a ray of the given
 // azimuth (clockwise from north) first crosses the ring.

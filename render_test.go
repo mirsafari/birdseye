@@ -1805,6 +1805,43 @@ func TestHostileCutsAreDrawnInTime(t *testing.T) {
 	}
 }
 
+// TestAFootprintOfManyPointsIsOrderedInTime: a footprint of 400,000
+// points in an arc north of the pin pairs with a thousand boxes in front
+// of it, and each pair's rays cross all of its edges. Counted as pairs,
+// that was a thousand steps: under the bound, and too few to look at the
+// context once. Counted as the points the rays cross, it is refused, and
+// a context that is done stops it at once.
+func TestAFootprintOfManyPointsIsOrderedInTime(t *testing.T) {
+	const m = 400000
+	arc := &prism{z1: 9}
+	for i := range m / 2 {
+		a := -1.2 + 2.4*float64(i)/(m/2)
+		arc.outer.pts = append(arc.outer.pts, point{300 * math.Sin(a), 300*math.Cos(a) - 100})
+	}
+	for i := m/2 - 1; i >= 0; i-- {
+		a := -1.2 + 2.4*float64(i)/(m/2)
+		arc.outer.pts = append(arc.outer.pts, point{305 * math.Sin(a), 305*math.Cos(a) - 100})
+	}
+	arc.outer.cut = make([]bool, len(arc.outer.pts))
+	scene := func() []*prism {
+		out := []*prism{arc}
+		for i := range 1000 {
+			a := -1.0 + 2.0*float64(i)/1000
+			out = append(out, box("", 150*math.Sin(a), 150*math.Cos(a)-100, 0.2, 0.2, 5))
+		}
+		return out
+	}
+	foot := point{0, -520}
+	done, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := order(done, scene(), foot); !errors.Is(err, context.Canceled) {
+		t.Errorf("ordering it with a context done: %v", err)
+	}
+	if _, err := order(t.Context(), scene(), foot); !errors.Is(err, ErrTooComplex) {
+		t.Errorf("ordering it: %v, want ErrTooComplex", err)
+	}
+}
+
 // TestABuildingIsDrawnWholeOrNotAtAll: whether a building is in the disc
 // was decided part by part, by each part's centre, so a footprint a tile
 // edge cut in two near the disc's edge was drawn in part, the drawn
