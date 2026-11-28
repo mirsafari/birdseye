@@ -376,8 +376,7 @@ func newTileReader(fr frame, id tileID, extent, reach float64) tileReader {
 
 // near reports whether a feature's box meets the square around the pin.
 func (t tileReader) near(f feature) bool {
-	lo, hi, ok := f.bounds()
-	return ok && hi.x >= t.lo.x && lo.x <= t.hi.x && hi.y >= t.lo.y && lo.y <= t.hi.y
+	return f.boxed && f.hi.x >= t.lo.x && f.lo.x <= t.hi.x && f.hi.y >= t.lo.y && f.lo.y <= t.hi.y
 }
 
 // wanted reports whether one polygon or line of a feature near the pin is
@@ -403,10 +402,9 @@ func (t tileReader) local(p tpoint) point { return t.fr.toLocal(t.ox, t.oy, t.u,
 // (its area positive in tile units) followed by its holes, and hands each
 // polygon whose exterior is wanted to yield, as copies of its own. The
 // holes of an exterior that is not wanted go with it.
-func (t *tileReader) eachPolygon(f feature, yield func(poly [][]tpoint)) error {
+func (t *tileReader) eachPolygon(f feature, yield func(poly [][]tpoint)) {
 	var poly [][]tpoint // nil while the last exterior is not wanted, or before the first
-	var err error
-	t.buf, err = f.eachPath(t.buf, func(path []tpoint) {
+	t.buf = f.eachPath(t.buf, func(path []tpoint) {
 		r := openRing(path)
 		if len(r) < 3 {
 			return
@@ -425,13 +423,9 @@ func (t *tileReader) eachPolygon(f feature, yield func(poly [][]tpoint)) error {
 			poly = append(poly, slices.Clone(r))
 		}
 	})
-	if err != nil {
-		return err
-	}
 	if poly != nil {
 		yield(poly)
 	}
-	return nil
 }
 
 // clipped clips a ring to the tile's own square, so a feature the
@@ -461,14 +455,11 @@ func (sc *scene) add(fr frame, id tileID, ls map[string]*layer, reach float64) e
 			if err := sc.spend(f); err != nil {
 				return err
 			}
-			err := t.eachPolygon(f, func(poly [][]tpoint) {
+			t.eachPolygon(f, func(poly [][]tpoint) {
 				if p, ok := t.prism(f, poly); ok {
 					sc.prisms = append(sc.prisms, p)
 				}
 			})
-			if err != nil {
-				return err
-			}
 		}
 		buf = t.buf
 	}
@@ -490,7 +481,7 @@ func (sc *scene) add(fr frame, id tileID, ls map[string]*layer, reach float64) e
 			if err := sc.spend(f); err != nil {
 				return err
 			}
-			err := t.eachPolygon(f, func(poly [][]tpoint) {
+			t.eachPolygon(f, func(poly [][]tpoint) {
 				var rings [][]point
 				for i, r := range poly {
 					c, ok := t.clipped(r)
@@ -506,9 +497,6 @@ func (sc *scene) add(fr frame, id tileID, ls map[string]*layer, reach float64) e
 					sc.patches = append(sc.patches, patch{kind: kind, rings: rings})
 				}
 			})
-			if err != nil {
-				return err
-			}
 		}
 		buf = t.buf
 	}
@@ -529,8 +517,7 @@ func (sc *scene) add(fr frame, id tileID, ls map[string]*layer, reach float64) e
 			if err := sc.spend(f); err != nil {
 				return err
 			}
-			var err error
-			buf, err = f.eachPath(buf, func(p []tpoint) {
+			buf = f.eachPath(buf, func(p []tpoint) {
 				if !t.wanted(p) {
 					return
 				}
@@ -542,9 +529,6 @@ func (sc *scene) add(fr frame, id tileID, ls map[string]*layer, reach float64) e
 					sc.strokes = append(sc.strokes, stroke{kind: kind, width: width, pts: pts})
 				}
 			})
-			if err != nil {
-				return err
-			}
 		}
 	}
 	return nil

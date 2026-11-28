@@ -147,10 +147,7 @@ func TestDecodeTileReadsLayersPropertiesAndRings(t *testing.T) {
 	if f.kind != geomPolygon || f.num("render_height") != 12 || !f.flag("hide_3d") {
 		t.Fatalf("feature = %+v", f)
 	}
-	paths, err := f.paths()
-	if err != nil {
-		t.Fatal(err)
-	}
+	paths := f.paths()
 	want := []tpoint{{100, 200}, {150, 200}, {150, 250}, {100, 250}, {100, 200}}
 	if len(paths) != 1 || len(paths[0]) != len(want) {
 		t.Fatalf("paths = %v", paths)
@@ -163,10 +160,17 @@ func TestDecodeTileReadsLayersPropertiesAndRings(t *testing.T) {
 	if area(openRing(paths[0])) <= 0 {
 		t.Fatal("an exterior ring must have a positive area in tile units")
 	}
-	lo, hi, ok := f.bounds()
-	if !ok || lo != (tpoint{100, 200}) || hi != (tpoint{150, 250}) {
-		t.Fatalf("bounds = %v %v %v", lo, hi, ok)
+	if !f.boxed || f.lo != (tpoint{100, 200}) || f.hi != (tpoint{150, 250}) {
+		t.Fatalf("box = %v %v %v", f.lo, f.hi, f.boxed)
 	}
+}
+
+// paths decodes the geometry into its paths: a polygon's rings closed
+// (first point repeated at the end), a line's parts open.
+func (f feature) paths() [][]tpoint {
+	var out [][]tpoint
+	f.eachPath(nil, func(path []tpoint) { out = append(out, slices.Clone(path)) })
+	return out
 }
 
 func TestDecodeTileRefusesTruncatedBytes(t *testing.T) {
@@ -602,11 +606,7 @@ func TestARingInsideItsTileIsWhatClippingWouldLeave(t *testing.T) {
 					if f.kind != geomPolygon {
 						continue
 					}
-					paths, err := f.paths()
-					if err != nil {
-						t.Fatal(err)
-					}
-					for _, path := range paths {
+					for _, path := range f.paths() {
 						r := openRing(path)
 						got, gotCut := clipRect(r, l.extent)
 						want, wantCut := clipSides(r, l.extent)
@@ -1538,6 +1538,20 @@ func TestDecodeTileRefusesWhatCannotBeDrawn(t *testing.T) {
 	}
 	if _, err := decodeTile(layerOf("poi", 0, feature), layers); err != nil {
 		t.Errorf("a layer the picture does not read: %v", err)
+	}
+	// A geometry that is not whole commands is refused with the tile, near
+	// the pin or not: an unknown command, a LineTo with fewer parameters
+	// than it says. The box was read past such a command as though it had
+	// parameters, and only a feature near the pin was refused.
+	for _, geometry := range [][]uint32{
+		append(square(100, 200, 50), 3|1<<3, 0, 0),
+		{1 | 1<<3, zz(100), zz(200), 2 | 3<<3, zz(50), 0, zz(0)},
+		{1 | 1<<3, zz(100)},
+	} {
+		bad := pb{}.packed(2, 0, 0).uint(3, 3).packed(4, geometry...)
+		if _, err := decodeTile(layerOf("building", 4096, bad), layers); !errors.Is(err, errMalformed) {
+			t.Errorf("geometry %v: %v", geometry, err)
+		}
 	}
 	for _, tags := range [][]uint32{{1, 0}, {0, 1}, {1 << 31, 0}, {0, 1<<32 - 1}} {
 		bad := pb{}.packed(2, tags...).uint(3, 3).packed(4, square(100, 200, 50)...)
