@@ -85,7 +85,7 @@ func TilesFor(pin Pin) [][3]int {
 	}
 	var out [][3]int
 	for _, id := range tilesAround(newFrame(pin), MaxRadius+reachMargin) {
-		out = append(out, [3]int{Zoom, id.x, id.y})
+		out = append(out, [3]int{Zoom, id.src(), id.y})
 	}
 	return out
 }
@@ -110,8 +110,17 @@ func (p Pin) OnMap() bool {
 	return math.Abs(p.Lat) <= MaxLatitude && math.Abs(p.Lng) <= 180
 }
 
-// tileID names one tile at Zoom.
+// tileID names one tile at Zoom. Its x runs on past the antimeridian,
+// below 0 to the west and from 2^Zoom on to the east, so a tile across it
+// is placed one world over, beside the pin, while it is read as the tile
+// it is (src).
 type tileID struct{ x, y int }
+
+// src is the tile's x in the tiles' own numbering, from 0 to 2^Zoom - 1.
+func (id tileID) src() int {
+	const n = 1 << Zoom
+	return (id.x%n + n) % n
+}
 
 // mercator is a position as a fraction of the Web Mercator world, x from
 // the antimeridian eastwards and y from the north edge southwards.
@@ -170,8 +179,11 @@ func (f frame) fromLocal(ox, oy, unit float64, p point) tpoint {
 const maxTiles = 256
 
 // tilesAround lists the tiles that cover a square of the given half-size
-// around the pin, west to east and north to south. It is nil when they
-// are more than maxTiles: the list is never built, whatever the size.
+// around the pin, west to east and north to south, those across the
+// antimeridian with an x past the world's (tileID). It is nil when they
+// are more than maxTiles: the list is never built, whatever the size. A
+// pin by the antimeridian read nothing across it: the tiles there were
+// asked for as x = -1 or 2^Zoom, which no source holds.
 func tilesAround(f frame, half float64) []tileID {
 	n := float64(int(1) << Zoom)
 	d := half / f.scale

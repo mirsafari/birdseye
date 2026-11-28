@@ -913,6 +913,72 @@ func TestAPinOffTheMapHasNoPictureAndReadsNoTiles(t *testing.T) {
 	}
 }
 
+// TestTilesAcrossTheAntimeridianAreRead: a pin by the antimeridian reads
+// the tiles across it from the other end of the numbering and places them
+// beside the pin, one world over. They were asked for as x = -1 or 2^Zoom,
+// which no source holds, and the half of the disc across was empty.
+func TestTilesAcrossTheAntimeridianAreRead(t *testing.T) {
+	const last = 1<<Zoom - 1
+	building := func(x, y int32) []byte {
+		return gzipTile(pb{}.uint(15, 2).bytes(1, []byte("building")).uint(5, 4096).
+			bytes(2, pb{}.uint(3, uint64(geomPolygon)).packed(4, square(x, y, 20)...)))
+	}
+	east, west := building(3700, 2000), building(50, 2000) // of tile last, and of tile 0
+	var asked [][2]int
+	src := tilesFunc(func(_ context.Context, z, x, y int) ([]byte, error) {
+		asked = append(asked, [2]int{x, y})
+		switch {
+		case x == last && y == 8191:
+			return east, nil
+		case x == 0 && y == 8191:
+			return west, nil
+		}
+		return nil, fs.ErrNotExist
+	})
+	for _, c := range []struct {
+		name string
+		pin  Pin
+	}{
+		{"west of the antimeridian", pinAt(last, 8191, 4002, 2010)},
+		{"east of it", pinAt(0, 8191, 40, 2010)},
+	} {
+		asked = nil
+		sc, _, err := loadScene(t.Context(), src, c.pin, MaxRadius+reachMargin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range asked {
+			if a[0] < 0 || a[0] > last {
+				t.Errorf("%s: asked for tile x = %d", c.name, a[0])
+			}
+		}
+		if len(sc.prisms) != 2 {
+			t.Fatalf("%s: %d footprints, want the one on each side", c.name, len(sc.prisms))
+		}
+		// Tile 0's building is east of tile last's, 446 tile units (266 m) on.
+		var xs []float64
+		for _, p := range sc.prisms {
+			xs = append(xs, centroid(p.outer.pts).x)
+		}
+		slices.Sort(xs)
+		if d := xs[1] - xs[0]; math.Abs(d-266.3) > 0.5 {
+			t.Errorf("%s: the footprints are %.1f m apart, want 266 m", c.name, d)
+		}
+		for _, x := range xs {
+			if math.Abs(x) > MaxRadius+reachMargin {
+				t.Errorf("%s: a footprint %.0f m east of the pin", c.name, x)
+			}
+		}
+	}
+	for _, lng := range []float64{-180, -179.9995, 179.9995, 180} {
+		for _, id := range TilesFor(Pin{0.001, lng}) {
+			if id[1] < 0 || id[1] > last {
+				t.Errorf("TilesFor(%v) lists x = %d", lng, id[1])
+			}
+		}
+	}
+}
+
 // TestARadiusTooWideIsRefused: a drawing's cost grows with its disc, so a
 // radius over WidestRadius is refused before a tile is read; the widest
 // one let through is drawn, from a list of tiles within the budget

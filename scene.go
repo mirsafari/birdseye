@@ -157,20 +157,20 @@ func loadScene(ctx context.Context, src Tiles, pin Pin, reach float64) (scene, i
 		if err := ctx.Err(); err != nil {
 			return sc, found, err
 		}
-		data, err := src.Tile(ctx, Zoom, id.x, id.y)
+		data, err := src.Tile(ctx, Zoom, id.src(), id.y)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.x, id.y, err)
+			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.src(), id.y, err)
 		}
 		found++
 		ls, err := decodeTile(data, layers)
 		if err != nil {
-			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.x, id.y, err)
+			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.src(), id.y, err)
 		}
 		if err := sc.add(fr, id, ls, reach); err != nil {
-			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.x, id.y, err)
+			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.src(), id.y, err)
 		}
 	}
 	if _, err := joinParts(ctx, sc.prisms, fr); err != nil {
