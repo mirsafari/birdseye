@@ -3,6 +3,8 @@ package birdseye
 import (
 	"math"
 	"slices"
+
+	"github.com/mirsafari/birdseye/internal/detmath"
 )
 
 // ring is a closed outline without its closing point: the edge from the
@@ -26,9 +28,9 @@ func area[P point | tpoint](pts []P) float64 {
 	n := len(pts)
 	for i := range pts {
 		a, b := point(pts[i]), point(pts[(i+1)%n])
-		s += a.x*b.y - b.x*a.y
+		s += float64(a.x*b.y) - float64(b.x*a.y)
 	}
-	return s / 2
+	return float64(s / 2)
 }
 
 // reverse turns the ring to run the other way, in place, its cut flags
@@ -167,7 +169,9 @@ func clipSides(pts []tpoint, size float64) (out []tpoint, cut []bool) {
 		}
 		return p.y <= size
 	}
-	at := func(a, b tpoint, t float64) tpoint { return tpoint{a.x + (b.x-a.x)*t, a.y + (b.y-a.y)*t} }
+	at := func(a, b tpoint, t float64) tpoint {
+		return tpoint{a.x + float64((b.x-a.x)*t), a.y + float64((b.y-a.y)*t)}
+	}
 	cross := func(k int, a, b tpoint) tpoint {
 		var p tpoint
 		switch k {
@@ -261,13 +265,13 @@ func clipConvex(pts []point, window []point) []point {
 	m := len(window)
 	side := func(k int, p point) float64 {
 		e0, e1 := window[k], window[(k+1)%m]
-		return (e1.x-e0.x)*(p.y-e0.y) - (e1.y-e0.y)*(p.x-e0.x)
+		return float64((e1.x-e0.x)*(p.y-e0.y)) - float64((e1.y-e0.y)*(p.x-e0.x))
 	}
 	in := func(k int, p point) bool { return side(k, p) >= 0 }
 	cross := func(k int, a, b point) point {
 		da, db := side(k, a), side(k, b)
 		t := da / (da - db)
-		return point{a.x + (b.x-a.x)*t, a.y + (b.y-a.y)*t}
+		return point{a.x + float64((b.x-a.x)*t), a.y + float64((b.y-a.y)*t)}
 	}
 	out := dedupe(clipPolygon(pts, m, in, cross))
 	if len(out) < 3 {
@@ -362,8 +366,8 @@ func clipLineRect(pts []tpoint, size float64) [][]tpoint {
 			kept.gap()
 			continue
 		}
-		pa := tpoint{a.x + (b.x-a.x)*t0, a.y + (b.y-a.y)*t0}
-		pb := tpoint{a.x + (b.x-a.x)*t1, a.y + (b.y-a.y)*t1}
+		pa := tpoint{a.x + float64((b.x-a.x)*t0), a.y + float64((b.y-a.y)*t0)}
+		pb := tpoint{a.x + float64((b.x-a.x)*t1), a.y + float64((b.y-a.y)*t1)}
 		kept.add(pa, pb, t1 < 1)
 	}
 	return kept.done()
@@ -400,17 +404,17 @@ func liangBarsky(a, b tpoint, size float64) (t0, t1 float64, ok bool) {
 // around the pin.
 func clipLineCircle(pts []point, radius float64) [][]point {
 	var kept pieces[point]
-	r2 := radius * radius
+	r2 := float64(radius * radius)
 	for i := 0; i+1 < len(pts); i++ {
 		a, b := pts[i], pts[i+1]
 		dx, dy := b.x-a.x, b.y-a.y
-		A := dx*dx + dy*dy
-		B := 2 * (a.x*dx + a.y*dy)
-		C := a.x*a.x + a.y*a.y - r2
+		A := float64(dx*dx) + float64(dy*dy)
+		B := 2 * (float64(a.x*dx) + float64(a.y*dy))
+		C := float64(a.x*a.x) + float64(a.y*a.y) - r2
 		if A == 0 {
 			continue
 		}
-		disc := B*B - 4*A*C
+		disc := float64(B*B) - float64(4*A*C)
 		if disc <= 0 {
 			kept.gap()
 			continue
@@ -421,8 +425,8 @@ func clipLineCircle(pts []point, radius float64) [][]point {
 			kept.gap()
 			continue
 		}
-		pa := point{a.x + dx*t0, a.y + dy*t0}
-		pb := point{a.x + dx*t1, a.y + dy*t1}
+		pa := point{a.x + float64(dx*t0), a.y + float64(dy*t0)}
+		pb := point{a.x + float64(dx*t1), a.y + float64(dy*t1)}
 		kept.add(pa, pb, t1 < 1)
 	}
 	return kept.done()
@@ -438,10 +442,10 @@ type disc struct {
 }
 
 func newDisc(radius float64) disc {
-	d := disc{radius: radius, polygon: make([]point, discSegments), inner: radius * math.Cos(math.Pi/discSegments)}
+	d := disc{radius: radius, polygon: make([]point, discSegments), inner: radius * detmath.Cos(math.Pi/discSegments)}
 	for k := range d.polygon {
 		a := 2 * math.Pi * float64(k) / float64(discSegments)
-		d.polygon[k] = point{radius * math.Cos(a), radius * math.Sin(a)}
+		d.polygon[k] = point{radius * detmath.Cos(a), radius * detmath.Sin(a)}
 	}
 	return d
 }
@@ -452,7 +456,7 @@ func newDisc(radius float64) disc {
 func (d disc) within(pts []point) bool {
 	r2 := d.inner * d.inner * (1 - 1e-9)
 	for _, p := range pts {
-		if p.x*p.x+p.y*p.y >= r2 {
+		if float64(p.x*p.x)+float64(p.y*p.y) >= r2 {
 			return false
 		}
 	}
@@ -479,7 +483,7 @@ func misses(pts []point, r float64) bool {
 	lo, hi := bbox(pts)
 	// The box's point nearest the pin.
 	nx, ny := max(lo.x, min(0, hi.x)), max(lo.y, min(0, hi.y))
-	return nx*nx+ny*ny > r*r*(1+1e-9)
+	return float64(nx*nx)+float64(ny*ny) > r*r*(1+1e-9)
 }
 
 // clip cuts a ground ring to the polygon. A ring wholly inside comes back

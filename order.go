@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"math"
 	"slices"
+
+	"github.com/mirsafari/birdseye/internal/detmath"
 )
 
 // order sorts the prisms back to front for the painter, and returns how
@@ -27,12 +29,12 @@ func order(ctx context.Context, prisms []*prism, foot point) (int, error) {
 	for _, p := range prisms {
 		lo, hi := math.Inf(1), math.Inf(-1)
 		for _, q := range p.outer.pts {
-			a := math.Atan2(q.x-foot.x, q.y-foot.y)
+			a := detmath.Atan2(q.x-foot.x, q.y-foot.y)
 			lo, hi = min(lo, a), max(hi, a)
 		}
 		p.az0, p.az1 = lo, hi
 		c := centroid(p.outer.pts)
-		p.dist = math.Hypot(c.x-foot.x, c.y-foot.y)
+		p.dist = detmath.Hypot(c.x-foot.x, c.y-foot.y)
 	}
 	idx := make([]int, n)
 	for i := range idx {
@@ -65,7 +67,7 @@ func order(ctx context.Context, prisms []*prism, foot point) (int, error) {
 			}
 			votes := 0
 			for _, t := range [3]float64{0.25, 0.5, 0.75} {
-				az := lo + (hi-lo)*t
+				az := lo + float64((hi-lo)*t)
 				ti, oki := rayHit(foot, az, pi.outer.pts)
 				tj, okj := rayHit(foot, az, pj.outer.pts)
 				if !oki || !okj || math.Abs(ti-tj) < 1e-6 {
@@ -148,19 +150,19 @@ const orderCheckEvery = 1 << 14
 // rayHit is the ground distance from the foot at which a ray of the given
 // azimuth (clockwise from north) first crosses the ring.
 func rayHit(foot point, az float64, pts []point) (float64, bool) {
-	dx, dy := math.Sin(az), math.Cos(az)
+	dx, dy := detmath.Sin(az), detmath.Cos(az)
 	best, ok := 0.0, false
 	n := len(pts)
 	for i := range pts {
 		a, b := pts[i], pts[(i+1)%n]
 		x1, y1 := a.x-foot.x, a.y-foot.y
 		ex, ey := b.x-a.x, b.y-a.y
-		den := dx*ey - dy*ex
+		den := float64(dx*ey) - float64(dy*ex)
 		if math.Abs(den) < 1e-12 {
 			continue
 		}
-		t := (x1*ey - y1*ex) / den
-		u := (x1*dy - y1*dx) / den
+		t := (float64(x1*ey) - float64(y1*ex)) / den
+		u := (float64(x1*dy) - float64(y1*dx)) / den
 		if t > 0 && u >= 0 && u <= 1 && (!ok || t < best) {
 			best, ok = t, true
 		}

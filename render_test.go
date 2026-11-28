@@ -5,9 +5,11 @@ import (
 	"compress/gzip"
 	"container/heap"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -728,6 +730,51 @@ func TestEveryPlaceRendersInOrder(t *testing.T) {
 		}
 		if !bytes.HasPrefix(pic.SVG, []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000"><g id="s"`)) {
 			t.Errorf("%s: svg starts %q", p.Name, pic.SVG[:80])
+		}
+	}
+}
+
+// updateGolden rewrites testdata/pictures.sha256 from what the fixtures
+// draw: go test -run TestTheFixturesDrawTheSameBytesEverywhere -update.
+var updateGolden = flag.Bool("update", false, "rewrite testdata/pictures.sha256")
+
+// TestTheFixturesDrawTheSameBytesEverywhere: every fixture picture, at
+// its own radius, at 360 m and at WidestRadius, is the bytes whose SHA-256
+// testdata/pictures.sha256 holds, on every architecture. The same tiles
+// drew other bytes on arm64 than on amd64 (four of 44 fixture pictures,
+// points kept or dropped by the disc's clip) while Go fused multiplies
+// and adds on the one and not the other and package math's functions
+// differed in their last bits. A change to what the fixtures draw changes
+// this file, and bumps StyleVersion.
+func TestTheFixturesDrawTheSameBytesEverywhere(t *testing.T) {
+	const golden = "testdata/pictures.sha256"
+	var got strings.Builder
+	for _, p := range places {
+		for _, r := range []float64{0, 360, WidestRadius} {
+			pic, err := RenderWith(t.Context(), fixtures, p.Pin, Options{Radius: r, DrawSparse: true})
+			if err != nil {
+				t.Fatalf("%s at %v m: %v", p.Name, r, err)
+			}
+			fmt.Fprintf(&got, "%x  %s %v\n", sha256.Sum256(pic.SVG), p.Name, r)
+		}
+	}
+	if *updateGolden {
+		if err := os.WriteFile(golden, []byte(got.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLines, gotLines := strings.Split(string(want), "\n"), strings.Split(got.String(), "\n")
+	if len(wantLines) != len(gotLines) {
+		t.Fatalf("%d pictures, %s holds %d", len(gotLines)-1, golden, len(wantLines)-1)
+	}
+	for i := range gotLines {
+		if gotLines[i] != wantLines[i] {
+			t.Errorf("drew %q, %s holds %q (on %s/%s)", gotLines[i], golden, wantLines[i], runtime.GOOS, runtime.GOARCH)
 		}
 	}
 }

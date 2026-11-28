@@ -394,7 +394,7 @@ func (t tileReader) wanted(pts []tpoint) bool {
 	}
 	nx := max(lo.x, min(t.pin.x, hi.x)) - t.pin.x
 	ny := max(lo.y, min(t.pin.y, hi.y)) - t.pin.y
-	return nx*nx+ny*ny <= t.reach2
+	return float64(nx*nx)+float64(ny*ny) <= t.reach2
 }
 
 func (t tileReader) local(p tpoint) point { return t.fr.toLocal(t.ox, t.oy, t.u, p) }
@@ -558,7 +558,8 @@ func (t tileReader) prism(f feature, poly [][]tpoint) (*prism, bool) {
 	for _, r := range poly {
 		whole += area(r)
 	}
-	whole *= math.Pow(t.u*t.fr.scale, 2)
+	unit := t.u * t.fr.scale // metres a tile unit
+	whole *= unit * unit
 	outer, ok := t.clipped(poly[0])
 	if !ok {
 		return nil, false

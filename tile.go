@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"math"
 	"os"
+
+	"github.com/mirsafari/birdseye/internal/detmath"
 )
 
 // Zoom is the zoom level the picture reads: the OpenMapTiles schema's
@@ -115,8 +117,8 @@ type tileID struct{ x, y int }
 // the antimeridian eastwards and y from the north edge southwards.
 func mercator(lat, lng float64) (x, y float64) {
 	x = (lng + 180) / 360
-	s := math.Sin(lat * math.Pi / 180)
-	y = 0.5 - math.Log((1+s)/(1-s))/(4*math.Pi)
+	s := detmath.Sin(lat * math.Pi / 180)
+	y = 0.5 - detmath.Log((1+s)/(1-s))/(4*math.Pi)
 	return x, y
 }
 
@@ -130,7 +132,7 @@ type frame struct {
 
 func newFrame(pin Pin) frame {
 	x0, y0 := mercator(pin.Lat, pin.Lng)
-	return frame{x0: x0, y0: y0, scale: 2 * math.Pi * earthRadius * math.Cos(pin.Lat*math.Pi/180)}
+	return frame{x0: x0, y0: y0, scale: 2 * math.Pi * earthRadius * detmath.Cos(pin.Lat*math.Pi/180)}
 }
 
 // tile returns where a tile's north-west corner is, as a fraction of the
@@ -139,7 +141,7 @@ func newFrame(pin Pin) frame {
 func (f frame) tile(id tileID, extent float64) (ox, oy, unit float64) {
 	n := float64(int(1) << Zoom)
 	unit = 1 / (n * extent)
-	return float64(id.x) / n, float64(id.y) / n, unit
+	return float64(float64(id.x) / n), float64(float64(id.y) / n), unit
 }
 
 // point is a position on the ground in metres: x east, y north of the pin.
@@ -148,8 +150,8 @@ type point struct{ x, y float64 }
 // toLocal converts a tile position.
 func (f frame) toLocal(ox, oy, unit float64, p tpoint) point {
 	return point{
-		x: (ox + p.x*unit - f.x0) * f.scale,
-		y: (f.y0 - (oy + p.y*unit)) * f.scale,
+		x: (ox + float64(p.x*unit) - f.x0) * f.scale,
+		y: (f.y0 - (oy + float64(p.y*unit))) * f.scale,
 	}
 }
 

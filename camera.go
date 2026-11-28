@@ -1,6 +1,10 @@
 package birdseye
 
-import "math"
+import (
+	"math"
+
+	"github.com/mirsafari/birdseye/internal/detmath"
+)
 
 // The picture's frame and camera. North is up, as on an ordinary map. The
 // camera stands south of the pin, looks down at it at Pitch, and aims at
@@ -33,24 +37,24 @@ type camera struct {
 func newCamera(radius, target float64) camera {
 	p := pitchDegrees * math.Pi / 180
 	d := radius * distanceRatio
-	h := d * math.Tan(p)
+	h := d * detmath.Tan(p)
 	return camera{
 		d: d, h: h, target: target,
-		cp: math.Cos(p), sp: math.Sin(p),
-		f: Width / (2 * radius) * fill * math.Hypot(d, h),
+		cp: detmath.Cos(p), sp: detmath.Sin(p),
+		f: Width / (2 * radius) * fill * detmath.Hypot(d, h),
 	}
 }
 
 // project maps a point x east, y north, z up (metres) to the frame.
 func (c camera) project(x, y, z float64) point {
 	vy, vz := y+c.d, z-c.target-c.h
-	depth := vy*c.cp - vz*c.sp
-	up := vy*c.sp + vz*c.cp
+	depth := float64(vy*c.cp) - float64(vz*c.sp)
+	up := float64(vy*c.sp) + float64(vz*c.cp)
 	return point{Width*PinX + c.f*x/depth, Height*PinY - c.f*up/depth}
 }
 
 // scale is frame units per metre at the pin, for line widths.
-func (c camera) scale() float64 { return c.f / math.Hypot(c.d, c.h) }
+func (c camera) scale() float64 { return c.f / detmath.Hypot(c.d, c.h) }
 
 // foot is where the camera stands on the ground; the back-to-front order
 // is judged from it.
@@ -73,4 +77,4 @@ func southEdge(radius float64) float64 { return -radius * (1 + distanceRatio) / 
 // inside out and throws its corners across the picture. No building in
 // Croatia comes near; a height mistyped in OpenStreetMap is whatever was
 // typed, and anybody can type one.
-func tallest(radius float64) float64 { return 0.9 * newCamera(radius, 0).h }
+func tallest(radius float64) float64 { return float64(0.9 * newCamera(radius, 0).h) }

@@ -26,7 +26,8 @@
 //     building's roof when there is one), which lands at PinX and PinY of
 //     the picture, so an HTML marker placed there stands on the pin.
 //   - North is up. The same tiles, pin and StyleVersion give the same
-//     bytes, so a hash of the SVG is a cache key and an address version.
+//     bytes, on every architecture, so a hash of the SVG is a cache key
+//     and an address version wherever the app runs.
 //   - ErrNoTiles and ErrTooSparse say when there is no picture worth
 //     showing, and none comes with them (nor with ErrTooComplex, for tiles
 //     a drawing refuses); a page then shows an ordinary

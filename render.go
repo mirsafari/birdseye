@@ -4,8 +4,9 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"math"
 	"slices"
+
+	"github.com/mirsafari/birdseye/internal/detmath"
 )
 
 const (
@@ -138,7 +139,7 @@ func placeRadius(prisms []*prism) float64 {
 	ns := make([]near, len(prisms))
 	for i, p := range prisms {
 		c := centroid(p.outer.pts)
-		ns[i] = near{math.Hypot(c.x, c.y), footprint(p), p.whole()}
+		ns[i] = near{detmath.Hypot(c.x, c.y), footprint(p), p.whole()}
 	}
 	// Stable, so footprints at one distance (the parts of a tower) keep
 	// the tiles' order whatever the sort's algorithm.
@@ -262,7 +263,7 @@ func draw(ctx context.Context, sc scene, radius float64) (Picture, error) {
 func inDisc(prisms []*prism, radius float64) []*prism {
 	in := map[*prism]bool{}
 	for _, p := range prisms {
-		if c := centroid(p.outer.pts); math.Hypot(c.x, c.y) <= radius {
+		if c := centroid(p.outer.pts); detmath.Hypot(c.x, c.y) <= radius {
 			in[p.whole()] = true
 		}
 	}
