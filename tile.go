@@ -76,9 +76,12 @@ func (t fsTiles) Tile(ctx context.Context, z, x, y int) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// TilesFor lists the tiles (z, x, y) a picture of the pin can read: every
-// tile within reach of the widest disc, none for a pin off the map.
-// Cutting fixtures from an archive takes these.
+// TilesFor lists the tiles (z, x, y) a picture of the pin at its own
+// radius can read: every tile within reach of the widest disc a place
+// gets (MaxRadius, and the margin around it: 460 m), none for a pin off
+// the map. Cutting fixtures from an archive takes these. A wider
+// Options.Radius, up to WidestRadius, reads tiles past these, and draws
+// from fixtures cut this way what of them there is.
 func TilesFor(pin Pin) [][3]int {
 	if !pin.OnMap() {
 		return nil
