@@ -97,17 +97,20 @@ func order(ctx context.Context, prisms []*prism, foot point) (int, error) {
 	done := make([]bool, n)
 	out := make([]*prism, 0, n)
 	cycles := 0
+	var left *farthest // every prism not yet drawn, for breaking cycles; made at the first
 	for len(out) < n {
 		if ready.Len() == 0 {
-			if err := ctx.Err(); err != nil { // each break looks at every prism left
+			if err := ctx.Err(); err != nil {
 				return 0, err
 			}
-			best := -1
-			for i := range prisms {
-				if !done[i] && (best < 0 || prisms[i].dist > prisms[best].dist) {
-					best = i
+			if left == nil {
+				left = &farthest{prisms: prisms, items: make([]int, n)}
+				for i := range left.items {
+					left.items[i] = i
 				}
+				heap.Init(left)
 			}
+			best := left.farthestLeft(done)
 			indeg[best] = 0
 			heap.Push(ready, best)
 			cycles++
@@ -163,6 +166,18 @@ func rayHit(foot point, az float64, pts []point) (float64, bool) {
 		}
 	}
 	return best, ok
+}
+
+// farthestLeft takes the farthest prism not yet done off the heap: the
+// one a cycle is broken at. Each prism leaves the heap once, so breaking
+// every cycle costs n log n, where looking at every prism left at each
+// break cost n² when the cycles were many.
+func (h *farthest) farthestLeft(done []bool) int {
+	for {
+		if i := heap.Pop(h).(int); !done[i] {
+			return i
+		}
+	}
 }
 
 // farthest is a heap of prism indexes, the farthest from the camera on

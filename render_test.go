@@ -3,6 +3,7 @@ package birdseye
 import (
 	"bytes"
 	"compress/gzip"
+	"container/heap"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"os"
 	"regexp"
 	"runtime"
@@ -1802,6 +1804,45 @@ func TestHostileCutsAreDrawnInTime(t *testing.T) {
 	}
 	if _, err := RenderWith(t.Context(), src, pin, Options{DrawSparse: true}); err != nil {
 		t.Error(err)
+	}
+}
+
+// TestACycleIsBrokenAtTheFarthestPrismLeft: order breaks a cycle by
+// drawing the farthest prism not yet drawn, the lower index first at one
+// distance. It looked at every prism left at every break; the heap must
+// choose as that did.
+func TestACycleIsBrokenAtTheFarthestPrismLeft(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 50 {
+		n := 1 + r.IntN(200)
+		prisms := make([]*prism, n)
+		for i := range prisms {
+			prisms[i] = &prism{dist: float64(r.IntN(20))} // many at one distance
+		}
+		h := &farthest{prisms: prisms, items: make([]int, n)}
+		for i := range h.items {
+			h.items[i] = i
+		}
+		heap.Init(h)
+		done := make([]bool, n)
+		for left := n; left > 0; left-- {
+			want := -1
+			for i := range prisms {
+				if !done[i] && (want < 0 || prisms[i].dist > prisms[want].dist) {
+					want = i
+				}
+			}
+			if got := h.farthestLeft(done); got != want {
+				t.Fatalf("broke a cycle at %d, want %d", got, want)
+			}
+			done[want] = true
+			for i := range done { // and others are drawn meanwhile
+				if !done[i] && r.IntN(8) == 0 {
+					done[i] = true
+					left--
+				}
+			}
+		}
 	}
 }
 
