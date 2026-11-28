@@ -35,7 +35,8 @@ type prism struct {
 }
 
 // whole is the prism that stands for the building: the prism itself, or
-// the part its footprint's other parts were joined to.
+// the part its footprint's other parts were joined to, which joinParts
+// leaves every part pointing at.
 func (p *prism) whole() *prism {
 	for p.of != nil {
 		p = p.of
@@ -264,6 +265,14 @@ func joinParts(ctx context.Context, prisms []*prism, fr frame) (int, error) {
 					rb.of = ra
 				}
 			}
+		}
+	}
+	// Every part points straight at its building, so whole, which every
+	// later stage asks of every prism, is one step: a part joined before
+	// its building was joined to another pointed at it through the other.
+	for _, p := range prisms {
+		if p.of != nil {
+			p.of = p.root()
 		}
 	}
 	return steps, nil

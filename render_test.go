@@ -1656,6 +1656,48 @@ func TestJoiningAndOrderingAreBounded(t *testing.T) {
 	}
 }
 
+// TestEveryPartPointsAtItsBuilding: a part joined to another before that
+// one was joined to a third pointed at its building through the other,
+// so whole walked a chain as long as the joins made it, every time every
+// later stage asked. joinParts leaves every part pointing at its
+// building: here Q is joined to P along one tile edge, then P to R along
+// another.
+func TestEveryPartPointsAtItsBuilding(t *testing.T) {
+	square := func(x0, y0, x1, y1 float64, cut ...int) *prism {
+		p := &prism{outer: ring{pts: []point{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}, cut: make([]bool, 4)}, z1: 9}
+		for _, c := range cut {
+			p.outer.cut[c] = true
+		}
+		return p
+	}
+	p := square(-10, -10, 0, 0, 1, 2) // cut along its east and north edges
+	q := square(0, -10, 10, 0, 3)     // east of P, cut along its west edge
+	r := square(-10.1, 0, 0, 10, 0)   // north of P, cut along its south edge, from a little further west
+	prisms := []*prism{p, q, r}
+	if _, err := joinParts(t.Context(), prisms, newFrame(Pin{45, 16})); err != nil {
+		t.Fatal(err)
+	}
+	for _, pr := range prisms {
+		if pr.whole() != r {
+			t.Fatal("the three parts are not one building")
+		}
+		if pr.of != nil && pr.of.of != nil {
+			t.Errorf("a part points at its building through another")
+		}
+	}
+	for _, pl := range places {
+		sc, _, err := loadScene(t.Context(), fixtures, pl.Pin, WidestRadius+reachMargin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pr := range sc.prisms {
+			if pr.of != nil && pr.of.of != nil {
+				t.Fatalf("%s: a part points at its building through another", pl.Name)
+			}
+		}
+	}
+}
+
 // comb is a footprint of the given teeth west of x = 110 m whose cut
 // edges, one a tooth, lie along x = 110 at [2k+offset, 2k+offset+0.8].
 func comb(teeth int, offset float64) *prism {
