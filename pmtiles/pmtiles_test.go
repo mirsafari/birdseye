@@ -52,6 +52,9 @@ type archive struct {
 	leaves [][]entry
 	data   []byte
 	tiles  Compression
+	// dataLength is the data section's length the header claims, when
+	// it is not len(data): an archive padded past its data.
+	dataLength uint64
 }
 
 func (a archive) bytes(t *testing.T) []byte {
@@ -77,7 +80,10 @@ func (a archive) bytes(t *testing.T) []byte {
 	put(40, headerLength+uint64(len(root)))
 	put(48, uint64(len(leaves)))
 	put(56, headerLength+uint64(len(root)+len(leaves)))
-	put(64, uint64(len(a.data)))
+	if a.dataLength == 0 {
+		a.dataLength = uint64(len(a.data))
+	}
+	put(64, a.dataLength)
 	h[97] = byte(CompressionGzip)
 	h[98] = byte(a.tiles)
 	h[99] = byte(TileTypeMVT)
@@ -373,7 +379,7 @@ func allocatedMB(f func()) float64 {
 func TestReadsAreBoundedByTheArchive(t *testing.T) {
 	at := zoom2()
 	claim := func(length uint32) []byte {
-		return archive{root: []entry{{tileID: 5, offset: 0, length: length, runLength: 1}}, data: []byte("aaa"), tiles: CompressionNone}.bytes(t)
+		return archive{root: []entry{{tileID: 5, offset: 0, length: length, runLength: 1}}, data: []byte("aaa"), tiles: CompressionNone, dataLength: uint64(length)}.bytes(t)
 	}
 	small := claim(7 << 20)
 	path := filepath.Join(t.TempDir(), "small.pmtiles")
@@ -421,5 +427,39 @@ func TestReadsAreBoundedByTheArchive(t *testing.T) {
 	}
 	if _, err := r.Tile(t.Context(), 2, at[6][0], at[6][1]); err == nil || err.Error() != "pmtiles: no such tile: file does not exist" {
 		t.Errorf("a missing tile: %v", err)
+	}
+}
+
+// TestReadsStayInTheirSections: a tile was bounded only by the archive's
+// end, so a damaged entry read the header, a directory or the metadata
+// as a tile, and a leaf directory likewise. Each is read within its own
+// section now.
+func TestReadsStayInTheirSections(t *testing.T) {
+	at := zoom2()
+	data := []byte("aaabbb")
+	whole := archive{root: []entry{{tileID: 5, offset: 3, length: 3, runLength: 1}}, data: data, tiles: CompressionNone}.bytes(t)
+	r, err := New(bytes.NewReader(whole))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tile, err := r.Tile(t.Context(), 2, at[5][0], at[5][1]); err != nil || string(tile) != "bbb" {
+		t.Fatalf("a tile inside the data section: %q, %v", tile, err)
+	}
+	// The same archive with its data section claimed shorter: the tile
+	// lies past its end, among bytes of the archive that are no tile.
+	short := archive{root: []entry{{tileID: 5, offset: 3, length: 3, runLength: 1}}, data: data, tiles: CompressionNone, dataLength: 4}.bytes(t)
+	if r, err = New(bytes.NewReader(append(short, "trailing bytes"...))); err != nil {
+		t.Fatal(err)
+	}
+	if tile, err := r.Tile(t.Context(), 2, at[5][0], at[5][1]); err == nil {
+		t.Errorf("a tile past its data section's end: %q, want an error", tile)
+	}
+	// A leaf directory past the leaf section's end.
+	leafy := archive{root: []entry{{tileID: 0, offset: 1 << 20, length: 10}}, data: data, tiles: CompressionNone}.bytes(t)
+	if r, err = New(padded{leafy, 4 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Tile(t.Context(), 2, at[5][0], at[5][1]); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a leaf directory past its section's end: %v, want an error that is not a missing tile", err)
 	}
 }

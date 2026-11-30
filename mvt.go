@@ -252,7 +252,11 @@ func gunzip(data []byte, limit int) ([]byte, error) {
 }
 
 // decodeTile reads the named layers of a tile, gzipped or not. A layer
-// missing from the tile is missing from the map.
+// missing from the tile is missing from the map, and a wanted layer the
+// tile holds twice makes it malformed (the format gives every layer a name
+// of its own): each layer is bounded (maxLayerFeatures) and the decoder
+// took the last of them, so a tile of 16 KB repeating one layer 63 times
+// decoded every copy, 479 MB of features.
 func decodeTile(data []byte, wanted map[string]bool) (map[string]*layer, error) {
 	data, err := gunzip(data, maxTileBytes)
 	if err != nil {
@@ -280,6 +284,9 @@ func decodeTile(data []byte, wanted map[string]bool) (map[string]*layer, error) 
 			return nil, err
 		}
 		if l != nil {
+			if _, twice := layers[name]; twice {
+				return nil, fmt.Errorf("%w: layer %q twice", errMalformed, name)
+			}
 			layers[name] = l
 		}
 	}

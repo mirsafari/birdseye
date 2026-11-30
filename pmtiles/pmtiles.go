@@ -152,7 +152,7 @@ func (r *Reader) Tile(ctx context.Context, z, x, y int) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if z < 0 || z > 31 || x < 0 || y < 0 || x >= 1<<z || y >= 1<<z {
+	if z < 0 || z > 31 || x < 0 || y < 0 || uint64(x) >= 1<<uint(z) || uint64(y) >= 1<<uint(z) { // in uint64: 1<<31 overflows a 32-bit int
 		return nil, errNoTile
 	}
 	id := TileID(uint8(z), uint32(x), uint32(y))
@@ -163,7 +163,7 @@ func (r *Reader) Tile(ctx context.Context, z, x, y int) ([]byte, error) {
 			return nil, errNoTile
 		}
 		if e.runLength > 0 {
-			at, err := within(r.header.DataOffset, e.offset)
+			at, err := within(r.header.DataOffset, r.header.DataLength, e.offset, uint64(e.length))
 			if err != nil {
 				return nil, fmt.Errorf("pmtiles: %w", err)
 			}
@@ -192,7 +192,7 @@ func (r *Reader) leaf(offset, length uint64) ([]entry, error) {
 	if ok {
 		return dir, nil
 	}
-	at, err := within(r.header.LeafOffset, offset)
+	at, err := within(r.header.LeafOffset, r.header.LeafLength, offset, length)
 	if err != nil {
 		return nil, fmt.Errorf("leaf directory: %w", err)
 	}
@@ -243,13 +243,19 @@ func (r *Reader) directory(offset, length uint64) ([]entry, error) {
 	return decodeDirectory(raw)
 }
 
-// within is where bytes at offset into a section that starts at base are
-// in the archive, or an error for a sum past any archive's end: one that
-// wraps around would read bytes from elsewhere.
-func within(base, offset uint64) (uint64, error) {
+// within is where length bytes at offset into a section of size bytes
+// that starts at base are in the archive, or an error for bytes that do
+// not end within the section: a damaged entry read the header, the
+// metadata or a directory as a tile, or wrapped around past any
+// archive's end to bytes from elsewhere.
+func within(base, size, offset, length uint64) (uint64, error) {
+	end, carry := bits.Add64(offset, length, 0)
+	if carry != 0 || end > size {
+		return 0, fmt.Errorf("%d bytes at %d in a section of %d", length, offset, size)
+	}
 	at, carry := bits.Add64(base, offset, 0)
 	if carry != 0 {
-		return 0, fmt.Errorf("an offset of %d into a section at %d", offset, base)
+		return 0, fmt.Errorf("%d bytes at %d in a section at %d", length, offset, base)
 	}
 	return at, nil
 }

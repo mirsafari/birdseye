@@ -12,7 +12,7 @@ import (
 const (
 	// StyleVersion changes whenever the same tiles and pin draw a different
 	// picture, so cached pictures are drawn again.
-	StyleVersion = 6
+	StyleVersion = 7
 
 	// MinBuildings is the fewest buildings worth a picture; with fewer
 	// Render answers ErrTooSparse, and a page is better off with an
@@ -40,6 +40,13 @@ const (
 	// some 22,000 at 3,000 m. No place's own radius is over MaxRadius; an
 	// app that takes a radius from outside checks it against this.
 	WidestRadius = 1000.0
+
+	// maxCutWork is the most work cutting the ground to the disc does,
+	// counted as the points every pass of a clip reads (a ring that is
+	// not wholly inside or outside the disc is cut by its 96 sides in
+	// turn) and the points of every line. The drawing that does most in
+	// Croatia does 177,000 (Plitvice at WidestRadius).
+	maxCutWork = 1 << 21
 
 	// reachMargin is how far beyond the radius tiles are read, for the
 	// footprints whose centre is inside the disc and whose walls are not.
@@ -186,8 +193,11 @@ func footprint(p *prism) float64 {
 // draw cuts the scene to the disc, finds the pinned building, orders the prisms and
 // writes the picture. It cuts the scene's prisms in place (to the ground
 // north of southEdge, and to the height the camera can see, tallest), so
-// a scene is drawn once. It gives up with the context's error once the
-// context is done, before it starts or while it orders.
+// a scene is drawn once. Cutting the ground to the disc, ordering and
+// writing each count their work against a bound (maxCutWork,
+// maxOrderWork, maxDrawnPoints) and look at the context as they go: past
+// a bound draw gives up with ErrTooComplex, and once the context is done
+// with the context's error.
 func draw(ctx context.Context, sc scene, radius float64) (Picture, error) {
 	if err := ctx.Err(); err != nil {
 		return Picture{}, err
@@ -226,10 +236,14 @@ func draw(ctx context.Context, sc scene, radius float64) (Picture, error) {
 	}
 
 	// Ground polygons and lines are cut to the disc.
+	cut := work{ctx: ctx, limit: maxCutWork, what: "points cut to the disc"}
 	for _, pt := range sc.patches {
 		var rings [][]point
 		for i, r := range pt.rings {
-			c := d.disc.clip(r)
+			c, err := d.disc.clip(r, &cut)
+			if err != nil {
+				return Picture{}, err
+			}
 			if len(c) < 3 {
 				if i == 0 {
 					break
@@ -246,7 +260,11 @@ func draw(ctx context.Context, sc scene, radius float64) (Picture, error) {
 		}
 	}
 	for _, s := range sc.strokes {
-		for _, part := range d.disc.cutLine(s.pts) {
+		parts, err := d.disc.cutLine(s.pts, &cut)
+		if err != nil {
+			return Picture{}, err
+		}
+		for _, part := range parts {
 			d.strokes = append(d.strokes, stroke{kind: s.kind, width: s.width, pts: part})
 		}
 	}
@@ -257,7 +275,10 @@ func draw(ctx context.Context, sc scene, radius float64) (Picture, error) {
 		return Picture{}, err
 	}
 	d.cycles = cycles
-	svg := writeSVG(d, cam)
+	svg, err := writeSVG(ctx, d, cam)
+	if err != nil {
+		return Picture{}, err
+	}
 	return Picture{
 		SVG:       svg,
 		Radius:    radius,

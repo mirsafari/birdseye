@@ -668,7 +668,7 @@ func TestACutEdgeDrawsNoWallAndNoOutline(t *testing.T) {
 	half := box("", -10, 0, 20, 10, 10)
 	half.outer.cut[0] = true // the south edge, which faces the camera
 	draw := func(p *prism) string {
-		w := &svgWriter{cam: cam}
+		w := newSVGWriter(t.Context(), cam)
 		w.prism(p, cam.foot())
 		return w.buf.String()
 	}
@@ -1648,6 +1648,7 @@ func TestTheDiscCutsAsClippingWould(t *testing.T) {
 		}
 		for _, radius := range []float64{placeRadius(sc.prisms), MinRadius} {
 			d := newDisc(radius)
+			cut := &work{ctx: t.Context(), limit: math.MaxInt, what: "points"}
 			for _, pt := range sc.patches {
 				for _, r := range pt.rings {
 					switch {
@@ -1658,13 +1659,22 @@ func TestTheDiscCutsAsClippingWould(t *testing.T) {
 					default:
 						clipped++
 					}
-					if got, want := d.clip(r), clipConvex(r, d.polygon); !slices.Equal(got, want) {
+					got, err := d.clip(r, cut)
+					want, err2 := clipConvex(r, d.polygon, cut)
+					if err != nil || err2 != nil {
+						t.Fatal(err, err2)
+					}
+					if !slices.Equal(got, want) {
 						t.Fatalf("%s at %v m: the disc cuts a ring to %v, clipping to %v", p.Name, radius, got, want)
 					}
 				}
 			}
 			for _, s := range sc.strokes {
-				got, want := d.cutLine(s.pts), clipLineCircle(s.pts, d.inner)
+				got, err := d.cutLine(s.pts, cut)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := clipLineCircle(s.pts, d.inner)
 				if len(got) != len(want) {
 					t.Fatalf("%s at %v m: the disc cuts a line to %d pieces, clipping to %d", p.Name, radius, len(got), len(want))
 				}
@@ -2007,8 +2017,10 @@ func TestHostileCutsAreDrawnInTime(t *testing.T) {
 	if len(sc.prisms) != 2 || sc.prisms[0].whole() == sc.prisms[1].whole() {
 		t.Errorf("%d footprints, joined %v: want the two combs apart", len(sc.prisms), sc.prisms[0].whole() == sc.prisms[len(sc.prisms)-1].whole())
 	}
-	if _, err := RenderWith(t.Context(), src, pin, Options{DrawSparse: true}); err != nil {
-		t.Error(err)
+	// Drawn, the two combs write 1.7 million points, past
+	// maxDrawnPoints: refused, where they were a picture of megabytes.
+	if _, err := RenderWith(t.Context(), src, pin, Options{DrawSparse: true}); !errors.Is(err, ErrTooComplex) {
+		t.Errorf("drawing the combs: %v, want ErrTooComplex", err)
 	}
 }
 
