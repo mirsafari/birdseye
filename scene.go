@@ -35,7 +35,8 @@ type prism struct {
 }
 
 // whole is the prism that stands for the building: the prism itself, or
-// the part its footprint's other parts were joined to.
+// the part its footprint's other parts were joined to, which joinParts
+// leaves every part pointing at.
 func (p *prism) whole() *prism {
 	for p.of != nil {
 		p = p.of
@@ -156,56 +157,70 @@ func loadScene(ctx context.Context, src Tiles, pin Pin, reach float64) (scene, i
 		if err := ctx.Err(); err != nil {
 			return sc, found, err
 		}
-		data, err := src.Tile(ctx, Zoom, id.x, id.y)
+		data, err := src.Tile(ctx, Zoom, id.src(), id.y)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.x, id.y, err)
+			return sc, found, tileError(id, err)
 		}
 		found++
 		ls, err := decodeTile(data, layers)
 		if err != nil {
-			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.x, id.y, err)
+			return sc, found, tileError(id, err)
 		}
 		if err := sc.add(fr, id, ls, reach); err != nil {
-			return sc, found, fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.x, id.y, err)
+			return sc, found, tileError(id, err)
 		}
 	}
-	if err := joinParts(ctx, sc.prisms, fr); err != nil {
+	if _, err := joinParts(ctx, sc.prisms, fr); err != nil {
 		return sc, found, err
 	}
 	evenHeights(sc.prisms)
 	return sc, found, nil
 }
 
+// tileError says which tile an error came from: after the error when the
+// tiles hold too much (ErrTooComplex, which names the package), before it
+// otherwise. The errors under it name no package or tile of their own, so
+// a message says each once: "birdseye: tile 14/8900/5900: malformed vector
+// tile", not "birdseye: tile 14/8900/5900: birdseye: malformed vector
+// tile".
+func tileError(id tileID, err error) error {
+	if errors.Is(err, ErrTooComplex) {
+		return fmt.Errorf("%w (tile %d/%d/%d)", err, Zoom, id.src(), id.y)
+	}
+	return fmt.Errorf("birdseye: tile %d/%d/%d: %w", Zoom, id.src(), id.y, err)
+}
+
 // joinParts finds the footprints a tile edge cut in two (each tile draws
 // its own side, so the building is drawn once and without a seam) and
 // makes them one building again for what is said of a building as a
 // whole: that it is the pinned one, and that it counts as one. Two parts
-// belong together when they stand as high as one another and cut edges of
-// theirs lie on one tile edge and mostly cover one another. A party wall
-// that ends on a tile edge meets the neighbour's cut at a point, not along
-// it; and the parts of a tower that stand over one another at different
-// heights stay the separate prisms they are away from a tile edge.
+// belong together when they stand as high as one another and a cut edge
+// of each lies on one tile edge and covers at least half of the other
+// (cutCovers). A party wall that ends on a tile edge meets the
+// neighbour's cut at a point, not along it; and the parts of a tower that
+// stand over one another at different heights stay the separate prisms
+// they are away from a tile edge.
 //
-// Only parts on the same tile edge, whose cuts overlap along it, can
-// belong together, so the cut edges are sorted by the tile edge they lie
-// on and along it, and only overlapping ones are compared: comparing
-// every pair of footprints on any tile edge took 13 seconds for a hostile
-// tile of 80,000 of them. It looks at the context as it goes.
-func joinParts(ctx context.Context, prisms []*prism, fr frame) error {
+// Only cut edges on the same tile edge that overlap along it can cover
+// one another, so the cut edges are sorted by the tile edge they lie on
+// and along it, and only overlapping ones are compared, one comparison a
+// step. The steps are bounded (maxJoinSteps) and the context is looked at
+// as they go. Comparing every pair of footprints on a tile edge took 13
+// seconds for a hostile tile of 80,000 of them; comparing every pair of
+// cut edges of two footprints that overlapped took 8.6 seconds, past any
+// deadline, for two hostile tiles of 2.4 KB whose cut edges interleave.
+// It returns the steps it took.
+func joinParts(ctx context.Context, prisms []*prism, fr frame) (int, error) {
 	type edge struct {
 		northSouth bool  // a tile edge along a meridian: x is constant
 		at         int64 // which one, in tiles at Zoom from the world's west or north edge
 	}
-	type span struct {
-		p      *prism
-		lo, hi float64 // the extent of its cut along the tile edge, in metres
-	}
 	tiles := float64(int64(1) << Zoom)
 	var edges []edge
-	spans := map[edge][]span{}
+	spans := map[edge][]cutSpan{}
 	cut := 0
 	for _, p := range prisms {
 		r := p.outer
@@ -213,10 +228,8 @@ func joinParts(ctx context.Context, prisms []*prism, fr frame) error {
 			continue
 		}
 		if cut++; cut > maxCutPrisms {
-			return fmt.Errorf("%w: more than %d footprints on tile edges", ErrTooComplex, maxCutPrisms)
+			return 0, fmt.Errorf("%w: more than %d footprints on tile edges", ErrTooComplex, maxCutPrisms)
 		}
-		var mine []span // one per tile edge the footprint is cut along
-		var on []edge
 		n := len(r.pts)
 		for i, a := range r.pts {
 			if !r.cut[i] {
@@ -224,56 +237,90 @@ func joinParts(ctx context.Context, prisms []*prism, fr frame) error {
 			}
 			b := r.pts[(i+1)%n]
 			var e edge
-			var lo, hi float64
+			var s cutSpan
 			switch {
 			case math.Abs(a.x-b.x) < cutEps && math.Abs(a.y-b.y) >= cutEps:
 				e = edge{true, int64(math.Round((a.x/fr.scale + fr.x0) * tiles))}
-				lo, hi = min(a.y, b.y), max(a.y, b.y)
+				s = cutSpan{p, a.x, min(a.y, b.y), max(a.y, b.y)}
 			case math.Abs(a.y-b.y) < cutEps && math.Abs(a.x-b.x) >= cutEps:
 				e = edge{false, int64(math.Round((fr.y0 - a.y/fr.scale) * tiles))}
-				lo, hi = min(a.x, b.x), max(a.x, b.x)
+				s = cutSpan{p, a.y, min(a.x, b.x), max(a.x, b.x)}
 			default: // no length along a tile edge: it covers nothing
 				continue
 			}
-			if k := slices.Index(on, e); k >= 0 {
-				mine[k].lo, mine[k].hi = min(mine[k].lo, lo), max(mine[k].hi, hi)
-				continue
-			}
-			on, mine = append(on, e), append(mine, span{p, lo, hi})
-		}
-		for k, e := range on {
 			if _, seen := spans[e]; !seen {
 				edges = append(edges, e)
 			}
-			spans[e] = append(spans[e], mine[k])
+			spans[e] = append(spans[e], s)
 		}
 	}
 	steps := 0
 	for _, e := range edges {
 		ss := spans[e]
-		slices.SortStableFunc(ss, func(a, b span) int { return cmp.Compare(a.lo, b.lo) })
+		slices.SortStableFunc(ss, func(a, b cutSpan) int { return cmp.Compare(a.lo, b.lo) })
 		for i, a := range ss {
 			for _, b := range ss[i+1:] {
 				if b.lo >= a.hi { // and so every one after it: they do not overlap
 					break
 				}
-				if steps++; steps%checkEvery == 0 {
+				if steps++; steps > maxJoinSteps {
+					return steps, fmt.Errorf("%w: more than %d cut edges overlapping on tile edges", ErrTooComplex, maxJoinSteps)
+				}
+				if steps%checkEvery == 0 {
 					if err := ctx.Err(); err != nil {
-						return err
+						return steps, err
 					}
 				}
-				if ra, rb := a.p.root(), b.p.root(); ra != rb && sameHeights(a.p, b.p) && sharesCut(a.p.outer, b.p.outer) {
+				if a.p == b.p || !cutCovers(a, b) {
+					continue
+				}
+				if ra, rb := a.p.root(), b.p.root(); ra != rb && sameHeights(a.p, b.p) {
 					rb.of = ra
 				}
 			}
 		}
 	}
-	return nil
+	// Every part points straight at its building, so whole, which every
+	// later stage asks of every prism, is one step: a part joined before
+	// its building was joined to another pointed at it through the other.
+	for _, p := range prisms {
+		if p.of != nil {
+			p.of = p.root()
+		}
+	}
+	return steps, nil
+}
+
+// cutSpan is a footprint's cut edge on a tile edge: where it lies across
+// the tile edge (the x of its start on a north-south one, the y on an
+// east-west one) and its extent along it, in metres.
+type cutSpan struct {
+	p      *prism
+	across float64
+	lo, hi float64
+}
+
+// cutCovers reports whether two cut edges on one tile edge are the two
+// sides of one cut: they lie on one line, and one covers at least half of
+// the other. The parts of one footprint cover each other's cut but for a
+// tile unit of rounding; neighbours whose shared wall ends on the tile
+// edge overlap by that rounding at most.
+func cutCovers(a, b cutSpan) bool {
+	if math.Abs(a.across-b.across) >= cutEps {
+		return false
+	}
+	over, shorter := min(a.hi, b.hi)-max(a.lo, b.lo), min(a.hi-a.lo, b.hi-b.lo)
+	return shorter > cutEps && over >= shorter/2
 }
 
 // maxCutPrisms is the most footprints on tile edges a scene joins. The
-// densest scene in Croatia has 515.
+// densest scene in Croatia has 955 (central Zagreb at WidestRadius).
 const maxCutPrisms = 1 << 14
+
+// maxJoinSteps is the most pairs of overlapping cut edges joinParts
+// compares. The scene that compares most in Croatia compares 574 (central
+// Zagreb at WidestRadius).
+const maxJoinSteps = 1 << 20
 
 // checkEvery is how many steps of a loop that can run long go between two
 // looks at the context.
@@ -342,8 +389,7 @@ func newTileReader(fr frame, id tileID, extent, reach float64) tileReader {
 
 // near reports whether a feature's box meets the square around the pin.
 func (t tileReader) near(f feature) bool {
-	lo, hi, ok := f.bounds()
-	return ok && hi.x >= t.lo.x && lo.x <= t.hi.x && hi.y >= t.lo.y && lo.y <= t.hi.y
+	return f.boxed && f.hi.x >= t.lo.x && f.lo.x <= t.hi.x && f.hi.y >= t.lo.y && f.lo.y <= t.hi.y
 }
 
 // wanted reports whether one polygon or line of a feature near the pin is
@@ -360,7 +406,7 @@ func (t tileReader) wanted(pts []tpoint) bool {
 	}
 	nx := max(lo.x, min(t.pin.x, hi.x)) - t.pin.x
 	ny := max(lo.y, min(t.pin.y, hi.y)) - t.pin.y
-	return nx*nx+ny*ny <= t.reach2
+	return float64(nx*nx)+float64(ny*ny) <= t.reach2
 }
 
 func (t tileReader) local(p tpoint) point { return t.fr.toLocal(t.ox, t.oy, t.u, p) }
@@ -369,10 +415,9 @@ func (t tileReader) local(p tpoint) point { return t.fr.toLocal(t.ox, t.oy, t.u,
 // (its area positive in tile units) followed by its holes, and hands each
 // polygon whose exterior is wanted to yield, as copies of its own. The
 // holes of an exterior that is not wanted go with it.
-func (t *tileReader) eachPolygon(f feature, yield func(poly [][]tpoint)) error {
+func (t *tileReader) eachPolygon(f feature, yield func(poly [][]tpoint)) {
 	var poly [][]tpoint // nil while the last exterior is not wanted, or before the first
-	var err error
-	t.buf, err = f.eachPath(t.buf, func(path []tpoint) {
+	t.buf = f.eachPath(t.buf, func(path []tpoint) {
 		r := openRing(path)
 		if len(r) < 3 {
 			return
@@ -391,13 +436,9 @@ func (t *tileReader) eachPolygon(f feature, yield func(poly [][]tpoint)) error {
 			poly = append(poly, slices.Clone(r))
 		}
 	})
-	if err != nil {
-		return err
-	}
 	if poly != nil {
 		yield(poly)
 	}
-	return nil
 }
 
 // clipped clips a ring to the tile's own square, so a feature the
@@ -427,14 +468,11 @@ func (sc *scene) add(fr frame, id tileID, ls map[string]*layer, reach float64) e
 			if err := sc.spend(f); err != nil {
 				return err
 			}
-			err := t.eachPolygon(f, func(poly [][]tpoint) {
+			t.eachPolygon(f, func(poly [][]tpoint) {
 				if p, ok := t.prism(f, poly); ok {
 					sc.prisms = append(sc.prisms, p)
 				}
 			})
-			if err != nil {
-				return err
-			}
 		}
 		buf = t.buf
 	}
@@ -456,7 +494,7 @@ func (sc *scene) add(fr frame, id tileID, ls map[string]*layer, reach float64) e
 			if err := sc.spend(f); err != nil {
 				return err
 			}
-			err := t.eachPolygon(f, func(poly [][]tpoint) {
+			t.eachPolygon(f, func(poly [][]tpoint) {
 				var rings [][]point
 				for i, r := range poly {
 					c, ok := t.clipped(r)
@@ -472,9 +510,6 @@ func (sc *scene) add(fr frame, id tileID, ls map[string]*layer, reach float64) e
 					sc.patches = append(sc.patches, patch{kind: kind, rings: rings})
 				}
 			})
-			if err != nil {
-				return err
-			}
 		}
 		buf = t.buf
 	}
@@ -495,8 +530,7 @@ func (sc *scene) add(fr frame, id tileID, ls map[string]*layer, reach float64) e
 			if err := sc.spend(f); err != nil {
 				return err
 			}
-			var err error
-			buf, err = f.eachPath(buf, func(p []tpoint) {
+			buf = f.eachPath(buf, func(p []tpoint) {
 				if !t.wanted(p) {
 					return
 				}
@@ -508,9 +542,6 @@ func (sc *scene) add(fr frame, id tileID, ls map[string]*layer, reach float64) e
 					sc.strokes = append(sc.strokes, stroke{kind: kind, width: width, pts: pts})
 				}
 			})
-			if err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -524,7 +555,8 @@ func (t tileReader) prism(f feature, poly [][]tpoint) (*prism, bool) {
 	for _, r := range poly {
 		whole += area(r)
 	}
-	whole *= math.Pow(t.u*t.fr.scale, 2)
+	unit := t.u * t.fr.scale // metres a tile unit
+	whole *= unit * unit
 	outer, ok := t.clipped(poly[0])
 	if !ok {
 		return nil, false

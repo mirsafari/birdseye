@@ -3,14 +3,18 @@ package birdseye
 import (
 	"bytes"
 	"compress/gzip"
+	"container/heap"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"os"
 	"regexp"
 	"runtime"
@@ -143,10 +147,7 @@ func TestDecodeTileReadsLayersPropertiesAndRings(t *testing.T) {
 	if f.kind != geomPolygon || f.num("render_height") != 12 || !f.flag("hide_3d") {
 		t.Fatalf("feature = %+v", f)
 	}
-	paths, err := f.paths()
-	if err != nil {
-		t.Fatal(err)
-	}
+	paths := f.paths()
 	want := []tpoint{{100, 200}, {150, 200}, {150, 250}, {100, 250}, {100, 200}}
 	if len(paths) != 1 || len(paths[0]) != len(want) {
 		t.Fatalf("paths = %v", paths)
@@ -159,10 +160,17 @@ func TestDecodeTileReadsLayersPropertiesAndRings(t *testing.T) {
 	if area(openRing(paths[0])) <= 0 {
 		t.Fatal("an exterior ring must have a positive area in tile units")
 	}
-	lo, hi, ok := f.bounds()
-	if !ok || lo != (tpoint{100, 200}) || hi != (tpoint{150, 250}) {
-		t.Fatalf("bounds = %v %v %v", lo, hi, ok)
+	if !f.boxed || f.lo != (tpoint{100, 200}) || f.hi != (tpoint{150, 250}) {
+		t.Fatalf("box = %v %v %v", f.lo, f.hi, f.boxed)
 	}
+}
+
+// paths decodes the geometry into its paths: a polygon's rings closed
+// (first point repeated at the end), a line's parts open.
+func (f feature) paths() [][]tpoint {
+	var out [][]tpoint
+	f.eachPath(nil, func(path []tpoint) { out = append(out, slices.Clone(path)) })
+	return out
 }
 
 func TestDecodeTileRefusesTruncatedBytes(t *testing.T) {
@@ -428,6 +436,21 @@ func TestClipRectMarksTheTileEdgeAsCut(t *testing.T) {
 	if pts2, _ := clipRect([]tpoint{{5000, 100}, {5100, 100}, {5100, 200}}, 4096); pts2 != nil {
 		t.Fatalf("a ring outside the tile survived: %v", pts2)
 	}
+
+	// An L whose one wing crosses the east side and whose other ends on
+	// the south side: the edge the clip makes on the east side is cut,
+	// the L's own wall on the south side is a wall. Every edge on a side
+	// was cut, so that wall was drawn in neither tile.
+	pts, cut = clipRect([]tpoint{{4000, 3000}, {4200, 3000}, {4200, 3100}, {4050, 3100}, {4050, 4096}, {4000, 4096}}, 4096)
+	for i, c := range cut {
+		a, b := pts[i], pts[(i+1)%len(pts)]
+		if east := a.x == 4096 && b.x == 4096; c != east {
+			t.Errorf("edge %v-%v: cut %v, want %v", a, b, c, east)
+		}
+	}
+	if len(cut) != 6 {
+		t.Errorf("the L clips to %v", pts)
+	}
 }
 
 // TestAClippedLineComesBackInItsPieces: a line that leaves the window and
@@ -458,6 +481,90 @@ func TestAClippedLineComesBackInItsPieces(t *testing.T) {
 	if got := clipLineCircle([]point{{-10, 0}, {-10, 0}, {10, 0}}, 100); len(got) != 1 || len(got[0]) != 2 {
 		t.Errorf("a line with a repeated point = %v", got)
 	}
+}
+
+// TestALineThatLeavesAndReentersCostsWhatItKeeps: a line that crosses
+// the window's edge again and again comes back in as many pieces, each
+// kept at its own length. Each piece was sized for the rest of the line,
+// so a road of 16,000 points zigzagging over a tile's side allocated a
+// gigabyte (N²/4 points), and so did one over the disc's circle.
+func TestALineThatLeavesAndReentersCostsWhatItKeeps(t *testing.T) {
+	const n = 16000
+	over, across := make([]tpoint, n), make([]point, n)
+	for i := range n {
+		over[i], across[i] = tpoint{-10, 100}, point{195, 0}
+		if i%2 == 1 {
+			over[i], across[i] = tpoint{10, 100}, point{205, 0}
+		}
+	}
+	var rect [][]tpoint
+	if mb := allocatedMB(func() { rect = clipLineRect(over, 4096) }); mb > 8 {
+		t.Errorf("clipping a line of %d points over the square's side allocated %.0f MB", n, mb)
+	}
+	var circle [][]point
+	if mb := allocatedMB(func() { circle = clipLineCircle(across, 200) }); mb > 8 {
+		t.Errorf("clipping a line of %d points across the circle allocated %.0f MB", n, mb)
+	}
+	if len(rect) != n/2 || len(circle) != n/2 {
+		t.Fatalf("%d and %d pieces, want %d each", len(rect), len(circle), n/2)
+	}
+	for _, p := range circle {
+		if len(p) > 3 || cap(p) > 4 {
+			t.Fatalf("a piece of %d points kept with room for %d", len(p), cap(p))
+		}
+	}
+
+	// The whole drawing: one such road in a tile of a hundred and some
+	// bytes, by the pin near the tile's west side.
+	geometry := []uint32{1 | 1<<3, zz(-10), zz(100), 2 | uint32(n-1)<<3}
+	for i := 1; i < n; i++ {
+		geometry = append(geometry, zz(20*int32(1-2*((i+1)%2))), 0)
+	}
+	tile := gzipTile(pb{}.uint(15, 2).bytes(1, []byte("transportation")).uint(5, 4096).
+		bytes(3, []byte("class")).bytes(4, pb{}.bytes(1, []byte("minor"))).
+		bytes(2, pb{}.packed(2, 0, 0).uint(3, uint64(geomLine)).packed(4, geometry...)))
+	src := tilesFunc(func(_ context.Context, z, x, y int) ([]byte, error) {
+		if x == 8900 && y == 5900 {
+			return tile, nil
+		}
+		return nil, fs.ErrNotExist
+	})
+	var err error
+	mb := allocatedMB(func() {
+		_, err = RenderWith(t.Context(), src, pinAt(8900, 5900, 500, 100), Options{DrawSparse: true})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mb > 64 {
+		t.Errorf("drawing a road of %d points in a tile of %d bytes allocated %.0f MB", n, len(tile), mb)
+	}
+}
+
+// allocatedMB is how many megabytes f allocates.
+func allocatedMB(f func()) float64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return float64(after.TotalAlloc-before.TotalAlloc) / 1e6
+}
+
+// gzipTile is a tile of one layer, gzipped as the archives store tiles.
+func gzipTile(layer pb) []byte {
+	var packed bytes.Buffer
+	zw := gzip.NewWriter(&packed)
+	_, _ = zw.Write(pb{}.bytes(3, layer))
+	_ = zw.Close()
+	return packed.Bytes()
+}
+
+// pinAt is the pin at (ux, uy) in the units of tile (x, y) at Zoom.
+func pinAt(x, y int, ux, uy float64) Pin {
+	n := float64(int(1) << Zoom)
+	wx, wy := (float64(x)+ux/4096)/n, (float64(y)+uy/4096)/n
+	return Pin{Lat: math.Atan(math.Sinh(math.Pi*(1-2*wy))) * 180 / math.Pi, Lng: wx*360 - 180}
 }
 
 // TestARingInsideItsTileIsWhatClippingWouldLeave: clipRect does not clip
@@ -499,11 +606,7 @@ func TestARingInsideItsTileIsWhatClippingWouldLeave(t *testing.T) {
 					if f.kind != geomPolygon {
 						continue
 					}
-					paths, err := f.paths()
-					if err != nil {
-						t.Fatal(err)
-					}
-					for _, path := range paths {
+					for _, path := range f.paths() {
 						r := openRing(path)
 						got, gotCut := clipRect(r, l.extent)
 						want, wantCut := clipSides(r, l.extent)
@@ -627,6 +730,51 @@ func TestEveryPlaceRendersInOrder(t *testing.T) {
 		}
 		if !bytes.HasPrefix(pic.SVG, []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000"><g id="s"`)) {
 			t.Errorf("%s: svg starts %q", p.Name, pic.SVG[:80])
+		}
+	}
+}
+
+// updateGolden rewrites testdata/pictures.sha256 from what the fixtures
+// draw: go test -run TestTheFixturesDrawTheSameBytesEverywhere -update.
+var updateGolden = flag.Bool("update", false, "rewrite testdata/pictures.sha256")
+
+// TestTheFixturesDrawTheSameBytesEverywhere: every fixture picture, at
+// its own radius, at 360 m and at WidestRadius, is the bytes whose SHA-256
+// testdata/pictures.sha256 holds, on every architecture. The same tiles
+// drew other bytes on arm64 than on amd64 (four of 44 fixture pictures,
+// points kept or dropped by the disc's clip) while Go fused multiplies
+// and adds on the one and not the other and package math's functions
+// differed in their last bits. A change to what the fixtures draw changes
+// this file, and bumps StyleVersion.
+func TestTheFixturesDrawTheSameBytesEverywhere(t *testing.T) {
+	const golden = "testdata/pictures.sha256"
+	var got strings.Builder
+	for _, p := range places {
+		for _, r := range []float64{0, 360, WidestRadius} {
+			pic, err := RenderWith(t.Context(), fixtures, p.Pin, Options{Radius: r, DrawSparse: true})
+			if err != nil {
+				t.Fatalf("%s at %v m: %v", p.Name, r, err)
+			}
+			fmt.Fprintf(&got, "%x  %s %v\n", sha256.Sum256(pic.SVG), p.Name, r)
+		}
+	}
+	if *updateGolden {
+		if err := os.WriteFile(golden, []byte(got.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLines, gotLines := strings.Split(string(want), "\n"), strings.Split(got.String(), "\n")
+	if len(wantLines) != len(gotLines) {
+		t.Fatalf("%d pictures, %s holds %d", len(gotLines)-1, golden, len(wantLines)-1)
+	}
+	for i := range gotLines {
+		if gotLines[i] != wantLines[i] {
+			t.Errorf("drew %q, %s holds %q (on %s/%s)", gotLines[i], golden, wantLines[i], runtime.GOOS, runtime.GOARCH)
 		}
 	}
 }
@@ -765,6 +913,72 @@ func TestAPinOffTheMapHasNoPictureAndReadsNoTiles(t *testing.T) {
 	}
 }
 
+// TestTilesAcrossTheAntimeridianAreRead: a pin by the antimeridian reads
+// the tiles across it from the other end of the numbering and places them
+// beside the pin, one world over. They were asked for as x = -1 or 2^Zoom,
+// which no source holds, and the half of the disc across was empty.
+func TestTilesAcrossTheAntimeridianAreRead(t *testing.T) {
+	const last = 1<<Zoom - 1
+	building := func(x, y int32) []byte {
+		return gzipTile(pb{}.uint(15, 2).bytes(1, []byte("building")).uint(5, 4096).
+			bytes(2, pb{}.uint(3, uint64(geomPolygon)).packed(4, square(x, y, 20)...)))
+	}
+	east, west := building(3700, 2000), building(50, 2000) // of tile last, and of tile 0
+	var asked [][2]int
+	src := tilesFunc(func(_ context.Context, z, x, y int) ([]byte, error) {
+		asked = append(asked, [2]int{x, y})
+		switch {
+		case x == last && y == 8191:
+			return east, nil
+		case x == 0 && y == 8191:
+			return west, nil
+		}
+		return nil, fs.ErrNotExist
+	})
+	for _, c := range []struct {
+		name string
+		pin  Pin
+	}{
+		{"west of the antimeridian", pinAt(last, 8191, 4002, 2010)},
+		{"east of it", pinAt(0, 8191, 40, 2010)},
+	} {
+		asked = nil
+		sc, _, err := loadScene(t.Context(), src, c.pin, MaxRadius+reachMargin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range asked {
+			if a[0] < 0 || a[0] > last {
+				t.Errorf("%s: asked for tile x = %d", c.name, a[0])
+			}
+		}
+		if len(sc.prisms) != 2 {
+			t.Fatalf("%s: %d footprints, want the one on each side", c.name, len(sc.prisms))
+		}
+		// Tile 0's building is east of tile last's, 446 tile units (266 m) on.
+		var xs []float64
+		for _, p := range sc.prisms {
+			xs = append(xs, centroid(p.outer.pts).x)
+		}
+		slices.Sort(xs)
+		if d := xs[1] - xs[0]; math.Abs(d-266.3) > 0.5 {
+			t.Errorf("%s: the footprints are %.1f m apart, want 266 m", c.name, d)
+		}
+		for _, x := range xs {
+			if math.Abs(x) > MaxRadius+reachMargin {
+				t.Errorf("%s: a footprint %.0f m east of the pin", c.name, x)
+			}
+		}
+	}
+	for _, lng := range []float64{-180, -179.9995, 179.9995, 180} {
+		for _, id := range TilesFor(Pin{0.001, lng}) {
+			if id[1] < 0 || id[1] > last {
+				t.Errorf("TilesFor(%v) lists x = %d", lng, id[1])
+			}
+		}
+	}
+}
+
 // TestARadiusTooWideIsRefused: a drawing's cost grows with its disc, so a
 // radius over WidestRadius is refused before a tile is read; the widest
 // one let through is drawn, from a list of tiles within the budget
@@ -809,6 +1023,30 @@ func TestARadiusTooWideIsRefused(t *testing.T) {
 	}
 }
 
+// TestARadiusTooNarrowIsRefused: a radius towards zero overflowed the
+// camera's focal length, and 5e-324 drew NaN and Inf into the paths. A
+// radius under NarrowestRadius is refused before a tile is read.
+func TestARadiusTooNarrowIsRefused(t *testing.T) {
+	pin := places[0].Pin
+	read := 0
+	counting := tilesFunc(func(ctx context.Context, z, x, y int) ([]byte, error) {
+		read++
+		return fixtures.Tile(ctx, z, x, y)
+	})
+	for _, radius := range []float64{5e-324, 1e-300, 1, NarrowestRadius - 0.1} {
+		if _, err := RenderWith(t.Context(), counting, pin, Options{Radius: radius, DrawSparse: true}); !errors.Is(err, ErrTooNarrow) {
+			t.Errorf("radius %v: %v, want ErrTooNarrow", radius, err)
+		}
+	}
+	if read != 0 {
+		t.Errorf("%d tiles were read for radii that are refused", read)
+	}
+	pic, err := RenderWith(t.Context(), counting, pin, Options{Radius: NarrowestRadius, DrawSparse: true})
+	if err != nil || pic.Radius != NarrowestRadius || bytes.Contains(pic.SVG, []byte("NaN")) || bytes.Contains(pic.SVG, []byte("Inf")) {
+		t.Errorf("the narrowest radius: drawn %v m around (%v)", pic.Radius, err)
+	}
+}
+
 // edgeScene is three buildings on the edge between two tiles, each cut in
 // two by it, as the two tiles carry them (each into its buffer), and a
 // pin in the first one's western half: the shop; a penthouse standing on
@@ -843,7 +1081,7 @@ func edgeScene(t *testing.T) scene {
 	if err := sc.add(fr, east, tile(0), 460); err != nil {
 		t.Fatal(err)
 	}
-	if err := joinParts(t.Context(), sc.prisms, fr); err != nil {
+	if _, err := joinParts(t.Context(), sc.prisms, fr); err != nil {
 		t.Fatal(err)
 	}
 	evenHeights(sc.prisms)
@@ -896,7 +1134,7 @@ func TestTheSidesOfACutBuildingAreOneHeight(t *testing.T) {
 	if w.z1 != 11 || e.z1 != 9.5 || !w.guessed || !e.guessed {
 		t.Fatalf("the tiles guess %v and %v m, want 11 and 9.5: the test shows nothing", w.z1, e.z1)
 	}
-	if err := joinParts(t.Context(), sc.prisms, fr); err != nil {
+	if _, err := joinParts(t.Context(), sc.prisms, fr); err != nil {
 		t.Fatal(err)
 	}
 	evenHeights(sc.prisms)
@@ -1032,11 +1270,23 @@ func TestAFootprintCutByATileEdgeIsOneBuilding(t *testing.T) {
 	}
 }
 
-func TestSharesCutTellsAFootprintFromItsNeighbour(t *testing.T) {
+// TestACutJoinsTheOtherHalfNotItsNeighbour: two footprints on either side
+// of a tile edge are one building when the cut edge of one covers at least
+// half of the other's; a neighbour whose party wall ends on the tile edge
+// meets the cut at a point, or overlaps it by a tile unit of rounding.
+func TestACutJoinsTheOtherHalfNotItsNeighbour(t *testing.T) {
 	half := func(x0, x1, y0, y1 float64, cut int) ring {
 		r := ring{pts: []point{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}, cut: make([]bool, 4)}
 		r.cut[cut] = true
 		return r
+	}
+	fr := newFrame(Pin{45, 16})
+	joined := func(a, b ring) bool {
+		pa, pb := &prism{outer: a, z1: 9}, &prism{outer: b, z1: 9}
+		if _, err := joinParts(t.Context(), []*prism{pa, pb}, fr); err != nil {
+			t.Fatal(err)
+		}
+		return pa.whole() == pb.whole()
 	}
 	west := half(-10, 0, 0, 10, 1) // its east edge is the cut
 	cases := []struct {
@@ -1051,13 +1301,55 @@ func TestSharesCutTellsAFootprintFromItsNeighbour(t *testing.T) {
 		{"a building along the same line further on", half(0, 10, 40, 50, 3), false},
 	}
 	for _, c := range cases {
-		if got := sharesCut(west, c.other); got != c.want {
-			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		if got := joined(west, c.other); got != c.want {
+			t.Errorf("%s: joined %v, want %v", c.name, got, c.want)
 		}
-		if got := sharesCut(c.other, west); got != c.want {
-			t.Errorf("%s, the other way round: %v, want %v", c.name, got, c.want)
+		if got := joined(c.other, west); got != c.want {
+			t.Errorf("%s, the other way round: joined %v, want %v", c.name, got, c.want)
+		}
+		if got := sharesCut(west, c.other); got != c.want {
+			t.Errorf("%s: the reference says %v, want %v", c.name, got, c.want)
 		}
 	}
+}
+
+// sharesCut is what joinParts decided pair by pair until it compared only
+// overlapping cut edges, kept as the reference it must agree with: the
+// rings are parts of one footprint cut by a tile edge when a cut edge of
+// each lies on the same line (a tile edge runs east or north) and one
+// covers at least half of the other.
+func sharesCut(a, b ring) bool {
+	const eps = cutEps
+	span := func(a0, a1, b0, b1 float64) (over, shorter float64) {
+		a0, a1 = min(a0, a1), max(a0, a1)
+		b0, b1 = min(b0, b1), max(b0, b1)
+		return min(a1, b1) - max(a0, b0), min(a1-a0, b1-b0)
+	}
+	covers := func(over, shorter float64) bool { return shorter > eps && over >= shorter/2 }
+	na, nb := len(a.pts), len(b.pts)
+	for i, p := range a.pts {
+		if !a.cut[i] {
+			continue
+		}
+		q := a.pts[(i+1)%na]
+		for j, r := range b.pts {
+			if !b.cut[j] {
+				continue
+			}
+			s := b.pts[(j+1)%nb]
+			switch {
+			case math.Abs(p.x-q.x) < eps && math.Abs(r.x-s.x) < eps && math.Abs(p.x-r.x) < eps: // both along one north-south edge
+				if covers(span(p.y, q.y, r.y, s.y)) {
+					return true
+				}
+			case math.Abs(p.y-q.y) < eps && math.Abs(r.y-s.y) < eps && math.Abs(p.y-r.y) < eps: // both along one east-west edge
+				if covers(span(p.x, q.x, r.x, s.x)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // TestABuildingDoesNotRunOnBehindTheCamera: a hall whose centre is in the
@@ -1149,6 +1441,45 @@ func TestATileFileLargerThanAnyTileIsNotRead(t *testing.T) {
 	}
 }
 
+// TestErrorsSayEachThingOnce: an error from a tile named the package and
+// the tile once for each layer it passed through ("birdseye: tile
+// 14/8900/5900: birdseye: malformed vector tile"). Each now names them
+// once, ErrTooComplex first since it names the package itself.
+func TestErrorsSayEachThingOnce(t *testing.T) {
+	pin := pinAt(8900, 5900, 2000, 2000)
+	from := func(tile []byte) Tiles {
+		return tilesFunc(func(_ context.Context, z, x, y int) ([]byte, error) {
+			if x == 8900 && y == 5900 {
+				return tile, nil
+			}
+			return nil, fs.ErrNotExist
+		})
+	}
+	building := func(field int, n int) []byte {
+		l := pb{}.uint(15, 2).bytes(1, []byte("building")).uint(5, 4096)
+		for range n {
+			l = l.bytes(field, nil)
+		}
+		return gzipTile(l)
+	}
+	big := FSTiles(fstest.MapFS{"14-8900-5900.pbf": {Data: make([]byte, maxTileBytes+1)}})
+	for _, c := range []struct {
+		name string
+		src  Tiles
+		want string
+	}{
+		{"a malformed tile", from([]byte{0x1a, 0x05, 0x0a}), "birdseye: tile 14/8900/5900: malformed vector tile"},
+		{"a tile too large", big, "birdseye: tile 14/8900/5900: read 14-8900-5900.pbf: 8388609 bytes, more than 8388608"},
+		{"a layer too large", from(building(2, maxLayerFeatures+1)), ErrTooComplex.Error() +
+			`: layer "building" holds 65537 features, 0 keys and 0 values, more than 65536, 4096 or 65536 (tile 14/8900/5900)`},
+	} {
+		_, err := Render(t.Context(), c.src, pin)
+		if err == nil || err.Error() != c.want {
+			t.Errorf("%s: %v, want %q", c.name, err, c.want)
+		}
+	}
+}
+
 // TestAHostileTileIsRefusedCheaply: a tile of a few kilobytes of gzip can
 // hold a footprint that laps a one-unit square a million times. Drawing
 // it made 920 MB of copies and an 84 MB picture; the points a drawing
@@ -1161,33 +1492,74 @@ func TestAHostileTileIsRefusedCheaply(t *testing.T) {
 		geometry = append(geometry, zz(1), 0, 0, zz(1), zz(-1), 0, 0, zz(-1))
 	}
 	geometry = append(geometry, 7|1<<3)
-	layerBytes := pb{}.uint(15, 2).bytes(1, []byte("building")).uint(5, 4096).
-		bytes(2, pb{}.uint(3, uint64(geomPolygon)).packed(4, geometry...))
-	var packed bytes.Buffer
-	zw := gzip.NewWriter(&packed)
-	_, _ = zw.Write(pb{}.bytes(3, layerBytes))
-	_ = zw.Close()
-	tile := packed.Bytes()
-	// The pin in the middle of the tile, on the footprint.
-	n := float64(int(1) << Zoom)
-	wx, wy := (8900+2000.0/4096)/n, (5900+2000.0/4096)/n
-	pin := Pin{Lat: math.Atan(math.Sinh(math.Pi*(1-2*wy))) * 180 / math.Pi, Lng: wx*360 - 180}
+	tile := gzipTile(pb{}.uint(15, 2).bytes(1, []byte("building")).uint(5, 4096).
+		bytes(2, pb{}.uint(3, uint64(geomPolygon)).packed(4, geometry...)))
 	src := tilesFunc(func(_ context.Context, z, x, y int) ([]byte, error) {
 		if x == 8900 && y == 5900 {
 			return tile, nil
 		}
 		return nil, fs.ErrNotExist
 	})
-	var before, after runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&before)
-	_, err := RenderWith(t.Context(), src, pin, Options{DrawSparse: true})
-	runtime.ReadMemStats(&after)
+	var err error
+	// The pin in the middle of the tile, on the footprint.
+	mb := allocatedMB(func() {
+		_, err = RenderWith(t.Context(), src, pinAt(8900, 5900, 2000, 2000), Options{DrawSparse: true})
+	})
 	if !errors.Is(err, ErrTooComplex) {
 		t.Fatalf("a tile of %d bytes lapping a square %d times: %v, want ErrTooComplex", len(tile), laps, err)
 	}
-	if mb := float64(after.TotalAlloc-before.TotalAlloc) / 1e6; mb > 32 {
+	if mb > 32 {
 		t.Errorf("refusing it allocated %.0f MB", mb)
+	}
+}
+
+// TestALayerIsBoundedBeforeItIsDecoded: a tile of 16 KB gzipped held 8 MB
+// of empty building features, which decoding made 933 MB of (532 MB at
+// once). A layer that holds more features, keys or values than any map
+// does is refused before they are decoded, and a layer the picture does
+// not read is not decoded, wherever its name stands.
+func TestALayerIsBoundedBeforeItIsDecoded(t *testing.T) {
+	layerOf := func(name string, field int, n int, nameLast bool) pb {
+		l := pb{}.uint(15, 2).uint(5, 4096)
+		if !nameLast {
+			l = l.bytes(1, []byte(name))
+		}
+		for range n {
+			l = l.bytes(field, nil)
+		}
+		if nameLast {
+			l = l.bytes(1, []byte(name))
+		}
+		return l
+	}
+	empty := gzipTile(layerOf("building", 2, (8<<20)/2-16, false))
+	var err error
+	if mb := allocatedMB(func() { _, err = decodeTile(empty, layers) }); mb > 40 {
+		t.Errorf("refusing %d bytes of empty features allocated %.0f MB", len(empty), mb)
+	}
+	if !errors.Is(err, ErrTooComplex) {
+		t.Errorf("8 MB of empty features: %v, want ErrTooComplex", err)
+	}
+	src := tilesFunc(func(context.Context, int, int, int) ([]byte, error) { return empty, nil })
+	if _, err := Render(t.Context(), src, pinAt(8900, 5900, 2000, 2000)); !errors.Is(err, ErrTooComplex) {
+		t.Errorf("drawing over such tiles: %v, want ErrTooComplex", err)
+	}
+
+	for _, c := range []struct {
+		field, bound int
+	}{{2, maxLayerFeatures}, {3, maxLayerKeys}, {4, maxLayerValues}} {
+		if _, err := decodeTile(pb{}.bytes(3, layerOf("building", c.field, c.bound, false)), layers); err != nil {
+			t.Errorf("field %d: a layer at the bound: %v", c.field, err)
+		}
+		if _, err := decodeTile(pb{}.bytes(3, layerOf("building", c.field, c.bound+1, false)), layers); !errors.Is(err, ErrTooComplex) {
+			t.Errorf("field %d: a layer past the bound: %v, want ErrTooComplex", c.field, err)
+		}
+	}
+
+	// 8 MB of keys in a layer the picture does not read, named last.
+	keys := gzipTile(layerOf("poi", 3, (8<<20)/2-16, true))
+	if mb := allocatedMB(func() { _, err = decodeTile(keys, layers) }); err != nil || mb > 40 {
+		t.Errorf("a layer not read, named after 8 MB of keys: %v, %.0f MB allocated", err, mb)
 	}
 }
 
@@ -1205,6 +1577,20 @@ func TestDecodeTileRefusesWhatCannotBeDrawn(t *testing.T) {
 	}
 	if _, err := decodeTile(layerOf("poi", 0, feature), layers); err != nil {
 		t.Errorf("a layer the picture does not read: %v", err)
+	}
+	// A geometry that is not whole commands is refused with the tile, near
+	// the pin or not: an unknown command, a LineTo with fewer parameters
+	// than it says. The box was read past such a command as though it had
+	// parameters, and only a feature near the pin was refused.
+	for _, geometry := range [][]uint32{
+		append(square(100, 200, 50), 3|1<<3, 0, 0),
+		{1 | 1<<3, zz(100), zz(200), 2 | 3<<3, zz(50), 0, zz(0)},
+		{1 | 1<<3, zz(100)},
+	} {
+		bad := pb{}.packed(2, 0, 0).uint(3, 3).packed(4, geometry...)
+		if _, err := decodeTile(layerOf("building", 4096, bad), layers); !errors.Is(err, errMalformed) {
+			t.Errorf("geometry %v: %v", geometry, err)
+		}
 	}
 	for _, tags := range [][]uint32{{1, 0}, {0, 1}, {1 << 31, 0}, {0, 1<<32 - 1}} {
 		bad := pb{}.packed(2, tags...).uint(3, 3).packed(4, square(100, 200, 50)...)
@@ -1427,14 +1813,38 @@ func TestJoiningAndOrderingAreBounded(t *testing.T) {
 	}
 	done, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := joinParts(done, along(maxCutPrisms), fr); !errors.Is(err, context.Canceled) {
+	if _, err := joinParts(done, along(maxCutPrisms), fr); !errors.Is(err, context.Canceled) {
 		t.Errorf("joining with a context done: %v", err)
 	}
-	if err := joinParts(t.Context(), along(maxCutPrisms+1), fr); !errors.Is(err, ErrTooComplex) {
+	if _, err := joinParts(t.Context(), along(maxCutPrisms+1), fr); !errors.Is(err, ErrTooComplex) {
 		t.Errorf("joining %d footprints on tile edges: %v, want ErrTooComplex", maxCutPrisms+1, err)
 	}
-	if err := joinParts(t.Context(), along(100), fr); err != nil {
+	if _, err := joinParts(t.Context(), along(100), fr); err != nil {
 		t.Errorf("joining a hundred: %v", err)
+	}
+
+	// Cut edges that all overlap, of footprints of as many heights: every
+	// pair is a step, and none joins.
+	heights := func(n int) []*prism {
+		out := along(n)
+		for i, p := range out {
+			p.z1 += float64(i)
+		}
+		return out
+	}
+	if _, err := joinParts(done, heights(2000), fr); !errors.Is(err, context.Canceled) {
+		t.Errorf("joining footprints of many heights with a context done: %v", err)
+	}
+	if steps, err := joinParts(t.Context(), heights(2000), fr); !errors.Is(err, ErrTooComplex) || steps > maxJoinSteps+1 {
+		t.Errorf("joining 2,000 footprints of as many heights along one tile edge: %v after %d steps, want ErrTooComplex", err, steps)
+	}
+	// Two footprints whose 20,000 cut edges each interleave along one tile
+	// edge, touching end to end: no cut edge overlaps another, so there
+	// is nothing to compare. Comparing every cut edge of the one with
+	// every cut edge of the other was 400 million comparisons.
+	a, b := comb(20000, 0), comb(20000, 1)
+	if steps, err := joinParts(t.Context(), []*prism{a, b}, fr); err != nil || steps != 0 || a.whole() == b.whole() {
+		t.Errorf("two interleaved combs: %d steps, %v, joined %v", steps, err, a.whole() == b.whole())
 	}
 
 	column := func(n int) []*prism { // n footprints north of the camera, one behind another
@@ -1450,6 +1860,231 @@ func TestJoiningAndOrderingAreBounded(t *testing.T) {
 	}
 	if _, err := order(t.Context(), column(3000), foot); !errors.Is(err, ErrTooComplex) {
 		t.Errorf("ordering %d footprints in one line: %v, want ErrTooComplex", 3000, err)
+	}
+}
+
+// TestEveryPartPointsAtItsBuilding: a part joined to another before that
+// one was joined to a third pointed at its building through the other,
+// so whole walked a chain as long as the joins made it, every time every
+// later stage asked. joinParts leaves every part pointing at its
+// building: here Q is joined to P along one tile edge, then P to R along
+// another.
+func TestEveryPartPointsAtItsBuilding(t *testing.T) {
+	square := func(x0, y0, x1, y1 float64, cut ...int) *prism {
+		p := &prism{outer: ring{pts: []point{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}, cut: make([]bool, 4)}, z1: 9}
+		for _, c := range cut {
+			p.outer.cut[c] = true
+		}
+		return p
+	}
+	p := square(-10, -10, 0, 0, 1, 2) // cut along its east and north edges
+	q := square(0, -10, 10, 0, 3)     // east of P, cut along its west edge
+	r := square(-10.1, 0, 0, 10, 0)   // north of P, cut along its south edge, from a little further west
+	prisms := []*prism{p, q, r}
+	if _, err := joinParts(t.Context(), prisms, newFrame(Pin{45, 16})); err != nil {
+		t.Fatal(err)
+	}
+	for _, pr := range prisms {
+		if pr.whole() != r {
+			t.Fatal("the three parts are not one building")
+		}
+		if pr.of != nil && pr.of.of != nil {
+			t.Errorf("a part points at its building through another")
+		}
+	}
+	for _, pl := range places {
+		sc, _, err := loadScene(t.Context(), fixtures, pl.Pin, WidestRadius+reachMargin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pr := range sc.prisms {
+			if pr.of != nil && pr.of.of != nil {
+				t.Fatalf("%s: a part points at its building through another", pl.Name)
+			}
+		}
+	}
+}
+
+// comb is a footprint of the given teeth west of x = 110 m whose cut
+// edges, one a tooth, lie along x = 110 at [2k+offset, 2k+offset+0.8].
+func comb(teeth int, offset float64) *prism {
+	var r ring
+	for k := range teeth {
+		y := 2*float64(k) + offset
+		r.pts = append(r.pts, point{110, y}, point{110, y + 0.8}, point{100, y + 0.8}, point{100, y + 2})
+		r.cut = append(r.cut, true, false, false, false)
+	}
+	r.pts = append(r.pts, point{90, 2*float64(teeth) + offset}, point{90, offset})
+	r.cut = append(r.cut, false, false)
+	return &prism{outer: r, z1: 9, guessed: true}
+}
+
+// TestHostileCutsAreDrawnInTime: two tiles of 2.4 KB gzipped hold a
+// footprint each whose cut edges, 43,000 of them, interleave along the
+// tile edge between them. Comparing every cut edge of the one with every
+// cut edge of the other took 8.6 seconds, as one step whatever the
+// context said. Now only overlapping cut edges are compared (each
+// footprint's own, 21 deep), each comparison a step that counts against
+// maxJoinSteps and the context.
+func TestHostileCutsAreDrawnInTime(t *testing.T) {
+	const passes = 21
+	// combRing is a ring of passes runs of teeth over the tile's side at
+	// x = side, one tooth every two units from y = yoff, the teeth
+	// pointing out of the tile (dir) and the ring closed inside it.
+	combRing := func(side, dir, yoff float64) []uint32 {
+		in, out := side-2*dir, side+2*dir
+		var pts [][2]int32
+		for p := range passes {
+			for i := range 2047 {
+				k := i
+				if p%2 == 1 {
+					k = 2046 - i
+				}
+				y := 2*float64(k) + yoff
+				tooth := [][2]float64{{in, y}, {out, y}, {out, y + 1}, {in, y + 1}}
+				if p%2 == 1 {
+					slices.Reverse(tooth)
+				}
+				for _, q := range tooth {
+					pts = append(pts, [2]int32{int32(q[0]), int32(q[1])})
+				}
+			}
+		}
+		back := int32(side - 96*dir)
+		pts = append(pts, [2]int32{back, pts[len(pts)-1][1]}, [2]int32{back, int32(yoff)})
+		tp := make([]tpoint, len(pts))
+		for i, q := range pts {
+			tp[i] = tpoint{float64(q[0]), float64(q[1])}
+		}
+		if area(tp) < 0 {
+			slices.Reverse(pts)
+		}
+		g := []uint32{1 | 1<<3, zz(pts[0][0]), zz(pts[0][1]), 2 | uint32(len(pts)-1)<<3}
+		for i := 1; i < len(pts); i++ {
+			g = append(g, zz(pts[i][0]-pts[i-1][0]), zz(pts[i][1]-pts[i-1][1]))
+		}
+		return append(g, 7|1<<3)
+	}
+	building := func(g []uint32) []byte {
+		return gzipTile(pb{}.uint(15, 2).bytes(1, []byte("building")).uint(5, 4096).
+			bytes(2, pb{}.uint(3, uint64(geomPolygon)).packed(4, g...)))
+	}
+	west, east := building(combRing(4096, 1, 0)), building(combRing(0, -1, 1))
+	src := tilesFunc(func(_ context.Context, z, x, y int) ([]byte, error) {
+		switch {
+		case x == 8900 && y == 5900:
+			return west, nil
+		case x == 8901 && y == 5900:
+			return east, nil
+		}
+		return nil, fs.ErrNotExist
+	})
+	pin := pinAt(8901, 5900, 0, 2048)
+	sc, _, err := loadScene(t.Context(), src, pin, MaxRadius+reachMargin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cuts := 0
+	for _, p := range sc.prisms {
+		p.of = nil
+		for _, c := range p.outer.cut {
+			if c {
+				cuts++
+			}
+		}
+	}
+	done, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := joinParts(done, sc.prisms, newFrame(pin)); !errors.Is(err, context.Canceled) {
+		t.Errorf("joining them with a context done: %v", err)
+	}
+	for _, p := range sc.prisms {
+		p.of = nil
+	}
+	if steps, err := joinParts(t.Context(), sc.prisms, newFrame(pin)); err != nil || steps > maxJoinSteps || cuts < 80000 {
+		t.Errorf("%d footprints with %d cut edges: %d steps, %v", len(sc.prisms), cuts, steps, err)
+	}
+	if len(sc.prisms) != 2 || sc.prisms[0].whole() == sc.prisms[1].whole() {
+		t.Errorf("%d footprints, joined %v: want the two combs apart", len(sc.prisms), sc.prisms[0].whole() == sc.prisms[len(sc.prisms)-1].whole())
+	}
+	if _, err := RenderWith(t.Context(), src, pin, Options{DrawSparse: true}); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestACycleIsBrokenAtTheFarthestPrismLeft: order breaks a cycle by
+// drawing the farthest prism not yet drawn, the lower index first at one
+// distance. It looked at every prism left at every break; the heap must
+// choose as that did.
+func TestACycleIsBrokenAtTheFarthestPrismLeft(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 50 {
+		n := 1 + r.IntN(200)
+		prisms := make([]*prism, n)
+		for i := range prisms {
+			prisms[i] = &prism{dist: float64(r.IntN(20))} // many at one distance
+		}
+		h := &farthest{prisms: prisms, items: make([]int, n)}
+		for i := range h.items {
+			h.items[i] = i
+		}
+		heap.Init(h)
+		done := make([]bool, n)
+		for left := n; left > 0; left-- {
+			want := -1
+			for i := range prisms {
+				if !done[i] && (want < 0 || prisms[i].dist > prisms[want].dist) {
+					want = i
+				}
+			}
+			if got := h.farthestLeft(done); got != want {
+				t.Fatalf("broke a cycle at %d, want %d", got, want)
+			}
+			done[want] = true
+			for i := range done { // and others are drawn meanwhile
+				if !done[i] && r.IntN(8) == 0 {
+					done[i] = true
+					left--
+				}
+			}
+		}
+	}
+}
+
+// TestAFootprintOfManyPointsIsOrderedInTime: a footprint of 400,000
+// points in an arc north of the pin pairs with a thousand boxes in front
+// of it, and each pair's rays cross all of its edges. Counted as pairs,
+// that was a thousand steps: under the bound, and too few to look at the
+// context once. Counted as the points the rays cross, it is refused, and
+// a context that is done stops it at once.
+func TestAFootprintOfManyPointsIsOrderedInTime(t *testing.T) {
+	const m = 400000
+	arc := &prism{z1: 9}
+	for i := range m / 2 {
+		a := -1.2 + 2.4*float64(i)/(m/2)
+		arc.outer.pts = append(arc.outer.pts, point{300 * math.Sin(a), 300*math.Cos(a) - 100})
+	}
+	for i := m/2 - 1; i >= 0; i-- {
+		a := -1.2 + 2.4*float64(i)/(m/2)
+		arc.outer.pts = append(arc.outer.pts, point{305 * math.Sin(a), 305*math.Cos(a) - 100})
+	}
+	arc.outer.cut = make([]bool, len(arc.outer.pts))
+	scene := func() []*prism {
+		out := []*prism{arc}
+		for i := range 1000 {
+			a := -1.0 + 2.0*float64(i)/1000
+			out = append(out, box("", 150*math.Sin(a), 150*math.Cos(a)-100, 0.2, 0.2, 5))
+		}
+		return out
+	}
+	foot := point{0, -520}
+	done, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := order(done, scene(), foot); !errors.Is(err, context.Canceled) {
+		t.Errorf("ordering it with a context done: %v", err)
+	}
+	if _, err := order(t.Context(), scene(), foot); !errors.Is(err, ErrTooComplex) {
+		t.Errorf("ordering it: %v, want ErrTooComplex", err)
 	}
 }
 

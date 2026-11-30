@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"math"
 	"os"
+
+	"github.com/mirsafari/birdseye/internal/detmath"
 )
 
 // Zoom is the zoom level the picture reads: the OpenMapTiles schema's
@@ -61,7 +63,7 @@ func (t fsTiles) Tile(ctx context.Context, z, x, y int) ([]byte, error) {
 	var buf bytes.Buffer
 	if info, err := f.Stat(); err == nil {
 		if info.Size() > maxTileBytes {
-			return nil, fmt.Errorf("birdseye: tile file %s of %d bytes, more than %d", name, info.Size(), maxTileBytes)
+			return nil, &fs.PathError{Op: "read", Path: name, Err: fmt.Errorf("%d bytes, more than %d", info.Size(), maxTileBytes)}
 		}
 		buf.Grow(int(info.Size()) + bytes.MinRead)
 	}
@@ -69,21 +71,24 @@ func (t fsTiles) Tile(ctx context.Context, z, x, y int) ([]byte, error) {
 		return nil, err
 	}
 	if buf.Len() > maxTileBytes {
-		return nil, fmt.Errorf("birdseye: tile file %s: more than %d bytes", name, maxTileBytes)
+		return nil, &fs.PathError{Op: "read", Path: name, Err: fmt.Errorf("more than %d bytes", maxTileBytes)}
 	}
 	return buf.Bytes(), nil
 }
 
-// TilesFor lists the tiles (z, x, y) a picture of the pin can read: every
-// tile within reach of the widest disc, none for a pin off the map.
-// Cutting fixtures from an archive takes these.
+// TilesFor lists the tiles (z, x, y) a picture of the pin at its own
+// radius can read: every tile within reach of the widest disc a place
+// gets (MaxRadius, and the margin around it: 460 m), none for a pin off
+// the map. Cutting fixtures from an archive takes these. A wider
+// Options.Radius, up to WidestRadius, reads tiles past these, and draws
+// from fixtures cut this way what of them there is.
 func TilesFor(pin Pin) [][3]int {
 	if !pin.OnMap() {
 		return nil
 	}
 	var out [][3]int
 	for _, id := range tilesAround(newFrame(pin), MaxRadius+reachMargin) {
-		out = append(out, [3]int{Zoom, id.x, id.y})
+		out = append(out, [3]int{Zoom, id.src(), id.y})
 	}
 	return out
 }
@@ -108,15 +113,24 @@ func (p Pin) OnMap() bool {
 	return math.Abs(p.Lat) <= MaxLatitude && math.Abs(p.Lng) <= 180
 }
 
-// tileID names one tile at Zoom.
+// tileID names one tile at Zoom. Its x runs on past the antimeridian,
+// below 0 to the west and from 2^Zoom on to the east, so a tile across it
+// is placed one world over, beside the pin, while it is read as the tile
+// it is (src).
 type tileID struct{ x, y int }
+
+// src is the tile's x in the tiles' own numbering, from 0 to 2^Zoom - 1.
+func (id tileID) src() int {
+	const n = 1 << Zoom
+	return (id.x%n + n) % n
+}
 
 // mercator is a position as a fraction of the Web Mercator world, x from
 // the antimeridian eastwards and y from the north edge southwards.
 func mercator(lat, lng float64) (x, y float64) {
 	x = (lng + 180) / 360
-	s := math.Sin(lat * math.Pi / 180)
-	y = 0.5 - math.Log((1+s)/(1-s))/(4*math.Pi)
+	s := detmath.Sin(lat * math.Pi / 180)
+	y = 0.5 - detmath.Log((1+s)/(1-s))/(4*math.Pi)
 	return x, y
 }
 
@@ -130,7 +144,7 @@ type frame struct {
 
 func newFrame(pin Pin) frame {
 	x0, y0 := mercator(pin.Lat, pin.Lng)
-	return frame{x0: x0, y0: y0, scale: 2 * math.Pi * earthRadius * math.Cos(pin.Lat*math.Pi/180)}
+	return frame{x0: x0, y0: y0, scale: 2 * math.Pi * earthRadius * detmath.Cos(pin.Lat*math.Pi/180)}
 }
 
 // tile returns where a tile's north-west corner is, as a fraction of the
@@ -139,7 +153,7 @@ func newFrame(pin Pin) frame {
 func (f frame) tile(id tileID, extent float64) (ox, oy, unit float64) {
 	n := float64(int(1) << Zoom)
 	unit = 1 / (n * extent)
-	return float64(id.x) / n, float64(id.y) / n, unit
+	return float64(float64(id.x) / n), float64(float64(id.y) / n), unit
 }
 
 // point is a position on the ground in metres: x east, y north of the pin.
@@ -148,8 +162,8 @@ type point struct{ x, y float64 }
 // toLocal converts a tile position.
 func (f frame) toLocal(ox, oy, unit float64, p tpoint) point {
 	return point{
-		x: (ox + p.x*unit - f.x0) * f.scale,
-		y: (f.y0 - (oy + p.y*unit)) * f.scale,
+		x: (ox + float64(p.x*unit) - f.x0) * f.scale,
+		y: (f.y0 - (oy + float64(p.y*unit))) * f.scale,
 	}
 }
 
@@ -168,8 +182,11 @@ func (f frame) fromLocal(ox, oy, unit float64, p point) tpoint {
 const maxTiles = 256
 
 // tilesAround lists the tiles that cover a square of the given half-size
-// around the pin, west to east and north to south. It is nil when they
-// are more than maxTiles: the list is never built, whatever the size.
+// around the pin, west to east and north to south, those across the
+// antimeridian with an x past the world's (tileID). It is nil when they
+// are more than maxTiles: the list is never built, whatever the size. A
+// pin by the antimeridian read nothing across it: the tiles there were
+// asked for as x = -1 or 2^Zoom, which no source holds.
 func tilesAround(f frame, half float64) []tileID {
 	n := float64(int(1) << Zoom)
 	d := half / f.scale

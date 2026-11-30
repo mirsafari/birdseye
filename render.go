@@ -4,14 +4,15 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"math"
 	"slices"
+
+	"github.com/mirsafari/birdseye/internal/detmath"
 )
 
 const (
 	// StyleVersion changes whenever the same tiles and pin draw a different
 	// picture, so cached pictures are drawn again.
-	StyleVersion = 5
+	StyleVersion = 6
 
 	// MinBuildings is the fewest buildings worth a picture; with fewer
 	// Render answers ErrTooSparse, and a page is better off with an
@@ -25,13 +26,19 @@ const (
 	MaxRadius = 400.0
 	BuiltArea = 25000.0
 
+	// NarrowestRadius is the narrowest Options.Radius drawn, in metres; a
+	// narrower one is ErrTooNarrow. Narrower, the disc holds part of one
+	// building, and towards zero the camera's focal length overflows: a
+	// radius of 5e-324 wrote NaN and Inf into the picture's paths.
+	NarrowestRadius = 50.0
+
 	// WidestRadius is the widest Options.Radius drawn, in metres; a wider
 	// one is ErrTooWide. A drawing's time and size grow with the buildings
-	// in its disc: around central Zagreb, 730 of them at 400 m (21 ms, a
-	// 450 KB picture), 3,400 at 1,000 m (70 ms, 1.9 MB) and 22,000 at
-	// 3,000 m (half a second, 10 MB). No place's own radius is over
-	// MaxRadius; an app that takes a radius from outside checks it against
-	// this.
+	// in its disc: around central Zagreb, 81 of them at its own 150 m
+	// (12 ms, 4 MB allocated, a 59 KB picture), 716 at 400 m (25 ms, 5 MB,
+	// 447 KB) and 3,380 at 1,000 m (117 ms, 15 MB, 1.9 MB), on an Apple M5;
+	// some 22,000 at 3,000 m. No place's own radius is over MaxRadius; an
+	// app that takes a radius from outside checks it against this.
 	WidestRadius = 1000.0
 
 	// reachMargin is how far beyond the radius tiles are read, for the
@@ -45,6 +52,9 @@ var (
 	ErrNoTiles = errors.New("birdseye: no tiles cover the pin")
 	// ErrTooWide is an Options.Radius over WidestRadius.
 	ErrTooWide = errors.New("birdseye: the radius is too wide to draw")
+	// ErrTooNarrow is an Options.Radius under NarrowestRadius (and over
+	// zero, which is the place's own).
+	ErrTooNarrow = errors.New("birdseye: the radius is too narrow to draw")
 	// ErrTooSparse is a place with fewer than MinBuildings buildings in
 	// the disc: no picture, unless Options.DrawSparse asks for it.
 	ErrTooSparse = errors.New("birdseye: too few buildings around the pin")
@@ -57,8 +67,10 @@ var (
 
 // Options vary a picture; the zero value is the picture as designed.
 type Options struct {
-	// Radius in metres, up to WidestRadius; zero is the place's own
-	// (placeRadius). A wider one is ErrTooWide.
+	// Radius in metres, from NarrowestRadius to WidestRadius; zero (or
+	// less, or not a number) is the place's own (placeRadius). A narrower
+	// one is ErrTooNarrow and a wider one ErrTooWide: refused, not
+	// clamped, so a picture is always of the radius asked for.
 	Radius float64
 	// DrawSparse draws a place of fewer than MinBuildings buildings too,
 	// in place of ErrTooSparse, for a tool that looks at such pictures;
@@ -90,14 +102,18 @@ func Render(ctx context.Context, tiles Tiles, pin Pin) (Picture, error) {
 	return RenderWith(ctx, tiles, pin, Options{})
 }
 
-// RenderWith draws the picture with options.
+// RenderWith draws the picture with options. An Options.Radius out of its
+// bounds is ErrTooNarrow or ErrTooWide, before a tile is read.
 func RenderWith(ctx context.Context, tiles Tiles, pin Pin, opts Options) (Picture, error) {
 	if !pin.OnMap() {
 		return Picture{}, ErrNoTiles
 	}
 	radius := opts.Radius
-	if radius > WidestRadius {
+	switch {
+	case radius > WidestRadius:
 		return Picture{}, ErrTooWide
+	case radius > 0 && radius < NarrowestRadius:
+		return Picture{}, ErrTooNarrow
 	}
 	reach := MaxRadius + reachMargin
 	if radius > 0 {
@@ -138,7 +154,7 @@ func placeRadius(prisms []*prism) float64 {
 	ns := make([]near, len(prisms))
 	for i, p := range prisms {
 		c := centroid(p.outer.pts)
-		ns[i] = near{math.Hypot(c.x, c.y), footprint(p), p.whole()}
+		ns[i] = near{detmath.Hypot(c.x, c.y), footprint(p), p.whole()}
 	}
 	// Stable, so footprints at one distance (the parts of a tower) keep
 	// the tiles' order whatever the sort's algorithm.
@@ -262,7 +278,7 @@ func draw(ctx context.Context, sc scene, radius float64) (Picture, error) {
 func inDisc(prisms []*prism, radius float64) []*prism {
 	in := map[*prism]bool{}
 	for _, p := range prisms {
-		if c := centroid(p.outer.pts); math.Hypot(c.x, c.y) <= radius {
+		if c := centroid(p.outer.pts); detmath.Hypot(c.x, c.y) <= radius {
 			in[p.whole()] = true
 		}
 	}

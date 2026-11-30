@@ -10,7 +10,9 @@ own theme. The building under the pin is drawn in the accent colour.
   <img alt="Two pictures drawn by birdseye: Split's old town with the octagonal building under the pin in the accent colour, and Komiža's harbour" src="docs/birdseye-light.png">
 </picture>
 
-Each picture is one SVG of 40 to 330 KB and takes milliseconds to draw. The
+Each picture is one SVG of 20 to 230 KB (3 to 34 KB gzipped) and takes a few
+milliseconds to draw: 4.5 ms the median over 441 places in Croatia, 13 at
+most, on an Apple M5. The
 colours come from the page's CSS, so the same file follows light and dark
 mode (switch GitHub's theme to see the other one), and the marker is the
 page's own HTML at a fixed point. `scripts/screenshot.sh` redraws these.
@@ -26,7 +28,7 @@ case err != nil:
 	// a read error, or ctx was done before the drawing was
 }
 // with an error there is no picture; otherwise
-// pic.SVG: about 40 to 330 KB, 8 to 56 KB gzipped; 1 to 16 ms to draw
+// pic.SVG: about 20 to 230 KB, 3 to 34 KB gzipped; 1 to 13 ms to draw
 ```
 
 On the page:
@@ -39,9 +41,10 @@ On the page:
 </div>
 ```
 
-The picture is a pure function of the tiles, the pin and `StyleVersion`, so
-nothing needs storing: draw on the first view and keep the bytes in memory,
-keyed by the pin, and use a hash of the SVG as the address's version. Draw
+The picture is a pure function of the tiles, the pin and `StyleVersion`, the
+same bytes on every architecture, so nothing needs storing: draw on the first
+view and keep the bytes in memory, keyed by the pin, and use a hash of the SVG
+as the address's version. Draw
 a pin once, though: a drawing allocates some megabytes on the way to its
 kilobytes, so views of a pin that is being drawn should wait for that
 drawing instead of each starting their own. The
@@ -97,9 +100,11 @@ scripts/build-tiles.sh                             # dist/croatia-z14.pmtiles
 BIRDSEYE_PMTILES=$PWD/dist/croatia-z14.pmtiles go test ./pmtiles   # the reader against Planetiler's archive (an absolute path: the test runs in pmtiles/)
 ```
 
-A change to what the same tiles and pin draw bumps `StyleVersion`. The
-render tests pin building counts per fixture place; they move when the
-fixtures are cut again from a newer archive (`birdseye cut`).
+A change to what the same tiles and pin draw bumps `StyleVersion` and moves
+the fixture pictures' hashes in `testdata/pictures.sha256`, which the tests
+check on every architecture (`go test -run TestTheFixturesDrawTheSameBytesEverywhere -update`
+rewrites them). The render tests pin building counts per fixture place; they
+move when the fixtures are cut again from a newer archive (`birdseye cut`).
 
 ## Licences
 

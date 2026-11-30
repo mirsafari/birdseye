@@ -2,8 +2,9 @@
 
 `tiles/` holds zoom-14 vector tiles (gzipped Mapbox Vector Tiles,
 `<z>-<x>-<y>.pbf`, XYZ numbering) around the pins in `places.json`: every
-tile within 540 m of each pin, more than the widest disc and its margin
-(460 m, `birdseye.TilesFor`) need.
+tile within 540 m of each pin, more than the widest disc a place gets and
+its margin (460 m, `birdseye.TilesFor`) need. A wider `Options.Radius`
+draws what of its tiles the fixtures hold.
 
 - **Source**: OpenStreetMap data from Geofabrik's Croatia extract of
   2026-11-25 (replication time 2026-11-25T21:22:46Z), built into tiles with

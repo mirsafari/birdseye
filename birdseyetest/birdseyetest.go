@@ -8,6 +8,7 @@ import (
 	"embed"
 	"encoding/json"
 	"io/fs"
+	"slices"
 
 	"github.com/mirsafari/birdseye"
 )
@@ -34,11 +35,22 @@ type Place struct {
 // Places are the pins the fixtures cover, in a fixed order: Split (the pin
 // on a building), Zagreb, Varaždin (the pin in a square) and Poreč, then
 // seven harder cases, the last one too sparse for a picture.
-var Places = load()
+//
+// Places is the importing tests' copy: a test that changes it changes what
+// it and the tests of its package after it read there, not what Named
+// answers. It stays a variable so that Places[i] and range Places read as
+// they did; AllPlaces is a copy of one's own.
+var Places = AllPlaces()
 
-// Named is the place of that name; it panics for a name not in Places.
+// places is the package's own list, which nothing outside changes.
+var places = load()
+
+// AllPlaces is a fresh copy of the places, the caller's own.
+func AllPlaces() []Place { return slices.Clone(places) }
+
+// Named is the place of that name; it panics for a name not among them.
 func Named(name string) Place {
-	for _, p := range Places {
+	for _, p := range places {
 		if p.Name == name {
 			return p
 		}

@@ -92,7 +92,7 @@ func one(args []string) error {
 	from := fs.String("tiles", "", "a PMTiles archive or a tiles directory (default: the fixtures)")
 	lat := fs.Float64("lat", 0, "latitude")
 	lng := fs.Float64("lng", 0, "longitude")
-	radius := fs.Float64("radius", 0, fmt.Sprintf("radius in metres, up to %.0f (0: the place's own)", birdseye.WidestRadius))
+	radius := fs.Float64("radius", 0, fmt.Sprintf("radius in metres, %.0f to %.0f (0: the place's own)", birdseye.NarrowestRadius, birdseye.WidestRadius))
 	out := fs.String("o", "birdseye.svg", "the SVG to write")
 	_ = fs.Parse(args)
 	src, err := open(*from)
@@ -149,7 +149,7 @@ func cut(args []string) error {
 				continue
 			}
 			if err != nil {
-				return err
+				return fmt.Errorf("tile %d/%d/%d: %w", t[0], t[1], t[2], err)
 			}
 			if err := os.WriteFile(filepath.Join(*out, fmt.Sprintf("%d-%d-%d.pbf", t[0], t[1], t[2])), data, 0o644); err != nil {
 				return err

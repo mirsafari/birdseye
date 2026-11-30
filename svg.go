@@ -6,6 +6,8 @@ import (
 	"math"
 	"slices"
 	"strconv"
+
+	"github.com/mirsafari/birdseye/internal/detmath"
 )
 
 // The picture takes its colours from the page: every fill and stroke is a
@@ -39,7 +41,11 @@ var light = point{-0.55, -0.83}
 
 // svgWriter writes the picture. The output is deterministic: the same
 // scene gives the same bytes (no map iteration, no generated ids), so a
-// picture's hash is its version.
+// picture's hash is its version. It is the same on every architecture
+// too: every product that is added to is rounded first (float64(a*b) + c),
+// which forbids the compiler a fused multiply-add, and the sines, cosines,
+// arctangents, logarithms and hypotenuses are package detmath's, not
+// package math's; testdata/pictures.sha256 holds the fixtures' pictures.
 type svgWriter struct {
 	buf bytes.Buffer
 	cam camera
@@ -238,11 +244,11 @@ func (w *svgWriter) prism(p *prism, foot point) int {
 			}
 			a, b := r.pts[i], r.pts[(i+1)%n]
 			nx, ny := b.y-a.y, -(b.x - a.x) // outward for a counter-clockwise outer, inward for a clockwise hole
-			mx, my := (a.x+b.x)/2, (a.y+b.y)/2
-			if nx*(foot.x-mx)+ny*(foot.y-my) <= 0 {
+			mx, my := float64((a.x+b.x)/2), float64((a.y+b.y)/2)
+			if float64(nx*(foot.x-mx))+float64(ny*(foot.y-my)) <= 0 {
 				continue
 			}
-			lit := (nx*light.x + ny*light.y) / math.Hypot(nx, ny)
+			lit := (float64(nx*light.x) + float64(ny*light.y)) / detmath.Hypot(nx, ny)
 			tone := 2
 			switch {
 			case lit > 0.35:
@@ -251,7 +257,7 @@ func (w *svgWriter) prism(p *prism, foot point) int {
 				tone = 1
 			}
 			walls = append(walls, wall{
-				dist: math.Hypot(mx-foot.x, my-foot.y),
+				dist: detmath.Hypot(mx-foot.x, my-foot.y),
 				tone: tone,
 				quad: [4]point{
 					w.cam.project(a.x, a.y, p.z0), w.cam.project(b.x, b.y, p.z0),

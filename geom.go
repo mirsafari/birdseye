@@ -3,6 +3,8 @@ package birdseye
 import (
 	"math"
 	"slices"
+
+	"github.com/mirsafari/birdseye/internal/detmath"
 )
 
 // ring is a closed outline without its closing point: the edge from the
@@ -26,9 +28,9 @@ func area[P point | tpoint](pts []P) float64 {
 	n := len(pts)
 	for i := range pts {
 		a, b := point(pts[i]), point(pts[(i+1)%n])
-		s += a.x*b.y - b.x*a.y
+		s += float64(a.x*b.y) - float64(b.x*a.y)
 	}
-	return s / 2
+	return float64(s / 2)
 }
 
 // reverse turns the ring to run the other way, in place, its cut flags
@@ -80,46 +82,6 @@ func (r ring) northOf(y float64) (out ring, ok bool) {
 // metres: the two tiles place their shared edge a few nanometres apart.
 const cutEps = 1e-3
 
-// sharesCut reports whether the two rings are parts of one footprint cut
-// by a tile edge: a cut edge of each lies on the same line (a tile edge
-// runs east or north) and one covers at least half of the other. Parts of
-// one footprint cover each other's cut but for a tile unit of rounding;
-// neighbours whose shared wall ends on the tile edge overlap by that
-// rounding at most.
-func sharesCut(a, b ring) bool {
-	const eps = cutEps
-	span := func(a0, a1, b0, b1 float64) (over, shorter float64) {
-		a0, a1 = min(a0, a1), max(a0, a1)
-		b0, b1 = min(b0, b1), max(b0, b1)
-		return min(a1, b1) - max(a0, b0), min(a1-a0, b1-b0)
-	}
-	covers := func(over, shorter float64) bool { return shorter > eps && over >= shorter/2 }
-	na, nb := len(a.pts), len(b.pts)
-	for i, p := range a.pts {
-		if !a.cut[i] {
-			continue
-		}
-		q := a.pts[(i+1)%na]
-		for j, r := range b.pts {
-			if !b.cut[j] {
-				continue
-			}
-			s := b.pts[(j+1)%nb]
-			switch {
-			case math.Abs(p.x-q.x) < eps && math.Abs(r.x-s.x) < eps && math.Abs(p.x-r.x) < eps: // both along one north-south edge
-				if covers(span(p.y, q.y, r.y, s.y)) {
-					return true
-				}
-			case math.Abs(p.y-q.y) < eps && math.Abs(r.y-s.y) < eps && math.Abs(p.y-r.y) < eps: // both along one east-west edge
-				if covers(span(p.x, q.x, r.x, s.x)) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 // contains reports whether p lies inside the ring (even-odd).
 func contains(pts []point, p point) bool {
 	in := false
@@ -158,9 +120,9 @@ func openRing(pts []tpoint) []tpoint {
 const sideEps = 1e-6
 
 // clipRect clips a ring in tile units to the square [0, size]² and marks
-// the edges that lie along the square's sides as cut. Most rings stand
-// wholly inside their tile: those are not clipped at all, which is where
-// a drawing spent a third of what it allocated.
+// the edges the clip made along the square's sides as cut. Most rings
+// stand wholly inside their tile: those are not clipped at all, which is
+// where a drawing spent a third of what it allocated.
 func clipRect(pts []tpoint, size float64) (out []tpoint, cut []bool) {
 	if !insideSquare(pts, size) {
 		return clipSides(pts, size)
@@ -186,10 +148,15 @@ func insideSquare(pts []tpoint, size float64) bool {
 }
 
 // clipSides is clipRect for a ring that crosses a side of the square
-// (Sutherland and Hodgman's algorithm, exact for a convex window). A
-// concave ring cut into several pieces comes back as one ring joined by
-// zero-width bridges along the side, which are cut edges too, so they
-// draw nothing.
+// (Sutherland and Hodgman's algorithm, exact for a convex window). The
+// edges it marks cut are the ones the clip made: along a side, from where
+// the ring left the square to where it came back in. A concave ring cut
+// into several pieces comes back as one ring joined by zero-width bridges
+// along the side, which are such edges too, so they draw nothing. An
+// edge of the ring's own that lies on a side is a wall the building has
+// there, as it is for a ring inside the square: every edge on a side was
+// a cut, so an L whose one wing crossed a side and whose other ended on
+// another side lost the wall at that end, in both tiles.
 func clipSides(pts []tpoint, size float64) (out []tpoint, cut []bool) {
 	in := func(k int, p tpoint) bool {
 		switch k {
@@ -202,7 +169,9 @@ func clipSides(pts []tpoint, size float64) (out []tpoint, cut []bool) {
 		}
 		return p.y <= size
 	}
-	at := func(a, b tpoint, t float64) tpoint { return tpoint{a.x + (b.x-a.x)*t, a.y + (b.y-a.y)*t} }
+	at := func(a, b tpoint, t float64) tpoint {
+		return tpoint{a.x + float64((b.x-a.x)*t), a.y + float64((b.y-a.y)*t)}
+	}
 	cross := func(k int, a, b tpoint) tpoint {
 		var p tpoint
 		switch k {
@@ -221,36 +190,56 @@ func clipSides(pts []tpoint, size float64) (out []tpoint, cut []bool) {
 		}
 		return p
 	}
-	out = clipPolygon(pts, 4, in, cross)
-	out = dedupe(out)
+	// made[i] says the edge into poly[i], from the point before it, is
+	// one the clip made. The ring's own edges are not.
+	poly, made := pts, make([]bool, len(pts))
+	var bufs [2]struct {
+		pts  []tpoint
+		made []bool
+	}
+	for k := range 4 {
+		if len(poly) == 0 {
+			return nil, nil
+		}
+		dst := &bufs[k%2]
+		dst.pts, dst.made = dst.pts[:0], dst.made[:0]
+		m := len(poly)
+		for i, b := range poly {
+			a := poly[(i+m-1)%m]
+			switch ia, ib := in(k, a), in(k, b); {
+			case ia && ib:
+				dst.pts, dst.made = append(dst.pts, b), append(dst.made, made[i])
+			case ia && !ib: // leaving: the part of this edge up to the side
+				dst.pts, dst.made = append(dst.pts, cross(k, a, b)), append(dst.made, made[i])
+			case !ia && ib: // coming back: along the side from where it left, then the rest of this edge
+				dst.pts, dst.made = append(dst.pts, cross(k, a, b), b), append(dst.made, true, made[i])
+			}
+		}
+		poly, made = dst.pts, dst.made
+	}
+	// Repeated points go, as dedupe drops them: the edge into a repeated
+	// point has no length, and the one after it keeps its own mark.
+	out = make([]tpoint, 0, len(poly))
+	into := make([]bool, 0, len(poly)) // into[i]: the edge into out[i] was made
+	for i, p := range poly {
+		if i > 0 && p == out[len(out)-1] {
+			continue
+		}
+		out, into = append(out, p), append(into, made[i])
+	}
+	for len(out) > 1 && out[0] == out[len(out)-1] {
+		into[0] = into[len(into)-1] // the last edge now runs into the first point
+		out, into = out[:len(out)-1], into[:len(into)-1]
+	}
 	// What is left of a footprint that only touches the square, a line
 	// along its side, is nothing.
 	if len(out) < 3 || math.Abs(area(out)) < sideEps {
 		return nil, nil
 	}
-	onSide := func(p tpoint, s int) bool {
-		switch s {
-		case 1:
-			return math.Abs(p.x) < sideEps
-		case 2:
-			return math.Abs(p.x-size) < sideEps
-		case 3:
-			return math.Abs(p.y) < sideEps
-		case 4:
-			return math.Abs(p.y-size) < sideEps
-		}
-		return false
-	}
-	cut = make([]bool, len(out))
 	n := len(out)
-	for i := range out {
-		a, b := out[i], out[(i+1)%n]
-		for s := 1; s <= 4; s++ {
-			if onSide(a, s) && onSide(b, s) {
-				cut[i] = true
-				break
-			}
-		}
+	cut = make([]bool, n)
+	for i := range cut {
+		cut[i] = into[(i+1)%n]
 	}
 	return out, cut
 }
@@ -276,13 +265,13 @@ func clipConvex(pts []point, window []point) []point {
 	m := len(window)
 	side := func(k int, p point) float64 {
 		e0, e1 := window[k], window[(k+1)%m]
-		return (e1.x-e0.x)*(p.y-e0.y) - (e1.y-e0.y)*(p.x-e0.x)
+		return float64((e1.x-e0.x)*(p.y-e0.y)) - float64((e1.y-e0.y)*(p.x-e0.x))
 	}
 	in := func(k int, p point) bool { return side(k, p) >= 0 }
 	cross := func(k int, a, b point) point {
 		da, db := side(k, a), side(k, b)
 		t := da / (da - db)
-		return point{a.x + (b.x-a.x)*t, a.y + (b.y-a.y)*t}
+		return point{a.x + float64((b.x-a.x)*t), a.y + float64((b.y-a.y)*t)}
 	}
 	out := dedupe(clipPolygon(pts, m, in, cross))
 	if len(out) < 3 {
@@ -328,11 +317,14 @@ func clipPolygon[P point | tpoint](pts []P, n int, in func(k int, p P) bool, cro
 
 // pieces collects what clipping leaves of a line: the parts of its
 // segments that survive, joined into a piece for as long as each starts
-// where the one before it ended.
+// where the one before it ended. The piece being collected grows in one
+// buffer, reused from piece to piece, and each piece is kept as a copy
+// of its own length: a piece sized for the rest of the line, as it was,
+// made a line that leaves and re-enters the window N times cost N² points
+// (a gigabyte for a road of 16,000 points zigzagging over a tile's side).
 type pieces[P point | tpoint] struct {
-	out  [][]P
-	cur  []P
-	left int // the points of the line not yet looked at, the most a new piece can take
+	out [][]P
+	cur []P
 }
 
 // add takes the part from a to b of the line's next segment. cutShort
@@ -340,7 +332,7 @@ type pieces[P point | tpoint] struct {
 func (c *pieces[P]) add(a, b P, cutShort bool) {
 	if len(c.cur) == 0 || c.cur[len(c.cur)-1] != a {
 		c.gap()
-		c.cur = append(make([]P, 0, c.left+1), a)
+		c.cur = append(c.cur, a)
 	}
 	c.cur = append(c.cur, b)
 	if cutShort {
@@ -352,9 +344,9 @@ func (c *pieces[P]) add(a, b P, cutShort bool) {
 // survives; a piece is at least one part.
 func (c *pieces[P]) gap() {
 	if len(c.cur) > 1 {
-		c.out = append(c.out, c.cur)
+		c.out = append(c.out, slices.Clone(c.cur))
 	}
-	c.cur = nil
+	c.cur = c.cur[:0]
 }
 
 // done is the pieces collected.
@@ -368,15 +360,14 @@ func (c *pieces[P]) done() [][]P {
 func clipLineRect(pts []tpoint, size float64) [][]tpoint {
 	var kept pieces[tpoint]
 	for i := 0; i+1 < len(pts); i++ {
-		kept.left = len(pts) - i - 1
 		a, b := pts[i], pts[i+1]
 		t0, t1, ok := liangBarsky(a, b, size)
 		if !ok {
 			kept.gap()
 			continue
 		}
-		pa := tpoint{a.x + (b.x-a.x)*t0, a.y + (b.y-a.y)*t0}
-		pb := tpoint{a.x + (b.x-a.x)*t1, a.y + (b.y-a.y)*t1}
+		pa := tpoint{a.x + float64((b.x-a.x)*t0), a.y + float64((b.y-a.y)*t0)}
+		pb := tpoint{a.x + float64((b.x-a.x)*t1), a.y + float64((b.y-a.y)*t1)}
 		kept.add(pa, pb, t1 < 1)
 	}
 	return kept.done()
@@ -413,18 +404,17 @@ func liangBarsky(a, b tpoint, size float64) (t0, t1 float64, ok bool) {
 // around the pin.
 func clipLineCircle(pts []point, radius float64) [][]point {
 	var kept pieces[point]
-	r2 := radius * radius
+	r2 := float64(radius * radius)
 	for i := 0; i+1 < len(pts); i++ {
-		kept.left = len(pts) - i - 1
 		a, b := pts[i], pts[i+1]
 		dx, dy := b.x-a.x, b.y-a.y
-		A := dx*dx + dy*dy
-		B := 2 * (a.x*dx + a.y*dy)
-		C := a.x*a.x + a.y*a.y - r2
+		A := float64(dx*dx) + float64(dy*dy)
+		B := 2 * (float64(a.x*dx) + float64(a.y*dy))
+		C := float64(a.x*a.x) + float64(a.y*a.y) - r2
 		if A == 0 {
 			continue
 		}
-		disc := B*B - 4*A*C
+		disc := float64(B*B) - float64(4*A*C)
 		if disc <= 0 {
 			kept.gap()
 			continue
@@ -435,8 +425,8 @@ func clipLineCircle(pts []point, radius float64) [][]point {
 			kept.gap()
 			continue
 		}
-		pa := point{a.x + dx*t0, a.y + dy*t0}
-		pb := point{a.x + dx*t1, a.y + dy*t1}
+		pa := point{a.x + float64(dx*t0), a.y + float64(dy*t0)}
+		pb := point{a.x + float64(dx*t1), a.y + float64(dy*t1)}
 		kept.add(pa, pb, t1 < 1)
 	}
 	return kept.done()
@@ -452,10 +442,10 @@ type disc struct {
 }
 
 func newDisc(radius float64) disc {
-	d := disc{radius: radius, polygon: make([]point, discSegments), inner: radius * math.Cos(math.Pi/discSegments)}
+	d := disc{radius: radius, polygon: make([]point, discSegments), inner: radius * detmath.Cos(math.Pi/discSegments)}
 	for k := range d.polygon {
 		a := 2 * math.Pi * float64(k) / float64(discSegments)
-		d.polygon[k] = point{radius * math.Cos(a), radius * math.Sin(a)}
+		d.polygon[k] = point{radius * detmath.Cos(a), radius * detmath.Sin(a)}
 	}
 	return d
 }
@@ -466,7 +456,7 @@ func newDisc(radius float64) disc {
 func (d disc) within(pts []point) bool {
 	r2 := d.inner * d.inner * (1 - 1e-9)
 	for _, p := range pts {
-		if p.x*p.x+p.y*p.y >= r2 {
+		if float64(p.x*p.x)+float64(p.y*p.y) >= r2 {
 			return false
 		}
 	}
@@ -493,7 +483,7 @@ func misses(pts []point, r float64) bool {
 	lo, hi := bbox(pts)
 	// The box's point nearest the pin.
 	nx, ny := max(lo.x, min(0, hi.x)), max(lo.y, min(0, hi.y))
-	return nx*nx+ny*ny > r*r*(1+1e-9)
+	return float64(nx*nx)+float64(ny*ny) > r*r*(1+1e-9)
 }
 
 // clip cuts a ground ring to the polygon. A ring wholly inside comes back
