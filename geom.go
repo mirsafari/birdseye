@@ -1,6 +1,7 @@
 package birdseye
 
 import (
+	"fmt"
 	"math"
 	"slices"
 
@@ -260,8 +261,8 @@ func dedupe[P point | tpoint](pts []P) []P {
 }
 
 // clipConvex clips a ring to a convex window whose points run counter-
-// clockwise.
-func clipConvex(pts []point, window []point) []point {
+// clockwise, counting its work in cut (clipPolygon).
+func clipConvex(pts []point, window []point, cut *work) ([]point, error) {
 	m := len(window)
 	side := func(k int, p point) float64 {
 		e0, e1 := window[k], window[(k+1)%m]
@@ -273,11 +274,14 @@ func clipConvex(pts []point, window []point) []point {
 		t := da / (da - db)
 		return point{a.x + float64((b.x-a.x)*t), a.y + float64((b.y-a.y)*t)}
 	}
-	out := dedupe(clipPolygon(pts, m, in, cross))
-	if len(out) < 3 {
-		return nil
+	clipped, err := clipPolygon(pts, m, in, cross, cut)
+	if err != nil {
+		return nil, err
 	}
-	return out
+	if out := dedupe(clipped); len(out) >= 3 {
+		return out, nil
+	}
+	return nil, nil
 }
 
 // clipPolygon is Sutherland and Hodgman's algorithm, exact for a convex
@@ -286,12 +290,26 @@ func clipConvex(pts []point, window []point) []point {
 // to b crosses it. Its two buffers take turns, so a clip allocates twice
 // however many planes it has (the disc has 96); the ring it returns is in
 // one of them, for the caller to copy (dedupe does).
-func clipPolygon[P point | tpoint](pts []P, n int, in func(k int, p P) bool, cross func(k int, a, b P) P) []P {
+//
+// A pass can add a point for every one it is given (a corner of the
+// window for every edge that comes back into it), so a ring that laps the
+// window again and again grows by the window's corners each lap: a park
+// of 240,000 laps in a tile of 7 KB grew to 189 MB of picture. Each pass
+// is counted in cut, as the points it reads, before it runs, and a ring
+// grown past maxCutRing points is ErrTooComplex: what a clip holds stays
+// within twice that, and what it does within cut's bound.
+func clipPolygon[P point | tpoint](pts []P, n int, in func(k int, p P) bool, cross func(k int, a, b P) P, cut *work) ([]P, error) {
 	var bufs [2][]P
 	out := pts
 	for k := range n {
 		if len(out) == 0 {
-			return nil
+			return nil, nil
+		}
+		if len(out) > maxCutRing {
+			return nil, fmt.Errorf("%w: a ring of more than %d points cut to the disc", ErrTooComplex, maxCutRing)
+		}
+		if err := cut.add(len(out)); err != nil {
+			return nil, err
 		}
 		src, dst := out, bufs[k%2][:0]
 		if dst == nil {
@@ -312,8 +330,13 @@ func clipPolygon[P point | tpoint](pts []P, n int, in func(k int, p P) bool, cro
 		}
 		bufs[k%2], out = dst, dst
 	}
-	return out
+	return out, nil
 }
+
+// maxCutRing is the most points a ring may grow to while it is cut to the
+// disc. A ring decodes from at most maxScenePoints, and a real one grows
+// by a few of the disc's corners at most.
+const maxCutRing = maxScenePoints
 
 // pieces collects what clipping leaves of a line: the parts of its
 // segments that survive, joined into a piece for as long as each starts
@@ -366,9 +389,7 @@ func clipLineRect(pts []tpoint, size float64) [][]tpoint {
 			kept.gap()
 			continue
 		}
-		pa := tpoint{a.x + float64((b.x-a.x)*t0), a.y + float64((b.y-a.y)*t0)}
-		pb := tpoint{a.x + float64((b.x-a.x)*t1), a.y + float64((b.y-a.y)*t1)}
-		kept.add(pa, pb, t1 < 1)
+		kept.add(lerp(a, b, t0), lerp(a, b, t1), t1 < 1)
 	}
 	return kept.done()
 }
@@ -425,11 +446,26 @@ func clipLineCircle(pts []point, radius float64) [][]point {
 			kept.gap()
 			continue
 		}
-		pa := point{a.x + float64(dx*t0), a.y + float64(dy*t0)}
-		pb := point{a.x + float64(dx*t1), a.y + float64(dy*t1)}
-		kept.add(pa, pb, t1 < 1)
+		kept.add(lerp(a, b, t0), lerp(a, b, t1), t1 < 1)
 	}
 	return kept.done()
+}
+
+// lerp is the point a fraction t of the way from a to b: a and b
+// themselves at 0 and 1, where a + (b-a)*1 can miss b in its last bit, so
+// that the part of the next segment, which starts at b, joins the piece
+// this part ends (pieces.add compares the points exactly). A line wholly
+// inside the circle came back as hundreds of pieces of one or two
+// segments.
+func lerp[P point | tpoint](a, b P, t float64) P {
+	switch t {
+	case 0:
+		return a
+	case 1:
+		return b
+	}
+	pa, pb := point(a), point(b)
+	return P(point{pa.x + float64((pb.x-pa.x)*t), pa.y + float64((pb.y-pa.y)*t)})
 }
 
 // disc is the drawn disc: the ground under it is a polygon of
@@ -486,27 +522,34 @@ func misses(pts []point, r float64) bool {
 	return float64(nx*nx)+float64(ny*ny) > r*r*(1+1e-9)
 }
 
-// clip cuts a ground ring to the polygon. A ring wholly inside comes back
-// as clipping would give it (every point kept, in order) without the 96
-// passes, and one wholly outside the circle as nothing.
-func (d disc) clip(pts []point) []point {
+// clip cuts a ground ring to the polygon, counting its work in cut. A
+// ring wholly inside comes back as clipping would give it (every point
+// kept, in order) without the 96 passes, and one wholly outside the
+// circle as nothing.
+func (d disc) clip(pts []point, cut *work) ([]point, error) {
+	if err := cut.add(len(pts)); err != nil {
+		return nil, err
+	}
 	switch {
 	case misses(pts, d.radius):
-		return nil
+		return nil, nil
 	case d.within(pts):
 		if out := dedupe(pts); len(out) >= 3 {
-			return out
+			return out, nil
 		}
-		return nil
+		return nil, nil
 	}
-	return clipConvex(pts, d.polygon)
+	return clipConvex(pts, d.polygon, cut)
 }
 
-// cutLine cuts a ground line to the inscribed circle; a line whose box
-// misses the circle leaves nothing.
-func (d disc) cutLine(pts []point) [][]point {
-	if misses(pts, d.inner) {
-		return nil
+// cutLine cuts a ground line to the inscribed circle, counting its work
+// in cut; a line whose box misses the circle leaves nothing.
+func (d disc) cutLine(pts []point, cut *work) ([][]point, error) {
+	if err := cut.add(len(pts)); err != nil {
+		return nil, err
 	}
-	return clipLineCircle(pts, d.inner)
+	if misses(pts, d.inner) {
+		return nil, nil
+	}
+	return clipLineCircle(pts, d.inner), nil
 }

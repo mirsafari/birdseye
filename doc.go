@@ -50,16 +50,18 @@
 // for concurrent use, as the package's sources are.
 //
 // Render takes a context and gives up, with the context's error, once it
-// is done: between two tiles, and as it joins and orders what it read,
-// the stages that grow faster than the buildings do, counting their work
-// as they go. What a drawing holds and does is bounded too: tiles that
-// hold more around the pin than any place does (broken or hostile ones;
-// a tile of a few kilobytes can describe millions of points or features)
-// are ErrTooComplex, past the features, keys and values of a layer, the
-// points decoded, the footprints on tile edges and the comparisons of
-// their cuts, or the work of ordering them, each far above what Croatia's
-// densest drawing needs. Neither a drawing's time nor its memory follows
-// what a tile claims. A Tiles answers a tile it does not hold with an
+// is done: between two tiles, and as it joins, cuts to the disc, orders
+// and writes what it read, counting their work as they go. What a drawing
+// holds and does is bounded too: tiles that hold more around the pin than
+// any place does (broken or hostile ones; a tile of a few kilobytes can
+// describe millions of points or features) are ErrTooComplex, past the
+// features, keys and values of a layer, the points decoded, the
+// footprints on tile edges and the comparisons of their cuts, the work of
+// cutting the ground to the disc, the work of ordering, or the points the
+// picture writes (a picture stays under some 7 MB), each far above what
+// Croatia's densest drawing needs. A tile that holds a layer twice is
+// malformed. Neither a drawing's time nor its memory follows what a tile
+// claims. A Tiles answers a tile it does not hold with an
 // error that is fs.ErrNotExist, as a file system does for a missing file,
 // so FSTiles passes a missing file on as it is and a source of one's own
 // says "missing" the way the standard library does.

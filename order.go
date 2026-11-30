@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"container/heap"
 	"context"
-	"fmt"
 	"math"
 	"slices"
 
@@ -44,7 +43,7 @@ func order(ctx context.Context, prisms []*prism, foot point) (int, error) {
 
 	after := make([][]int, n) // after[i]: the prisms drawn after i
 	indeg := make([]int, n)
-	work, looked := 0, 0
+	pairs := work{ctx: ctx, limit: maxOrderWork, what: "footprint points to order"}
 	for k, i := range idx {
 		pi := prisms[i]
 		for _, j := range idx[k+1:] {
@@ -52,14 +51,8 @@ func order(ctx context.Context, prisms []*prism, foot point) (int, error) {
 			if pj.az0 >= pi.az1 {
 				break
 			}
-			if work += len(pi.outer.pts) + len(pj.outer.pts); work > maxOrderWork {
-				return 0, fmt.Errorf("%w: more than %d footprint points to order", ErrTooComplex, maxOrderWork)
-			}
-			if work-looked >= orderCheckEvery {
-				looked = work
-				if err := ctx.Err(); err != nil {
-					return 0, err
-				}
+			if err := pairs.add(len(pi.outer.pts) + len(pj.outer.pts)); err != nil {
+				return 0, err
 			}
 			lo, hi := max(pi.az0, pj.az0), min(pi.az1, pj.az1)
 			if hi-lo < 1e-5 {
@@ -142,10 +135,6 @@ func order(ctx context.Context, prisms []*prism, foot point) (int, error) {
 // seconds past a 50 ms deadline, and below 1,024 pairs the context was
 // never looked at.
 const maxOrderWork = 1 << 25
-
-// orderCheckEvery is how much of order's work goes between two looks at
-// the context: some tens of microseconds.
-const orderCheckEvery = 1 << 14
 
 // rayHit is the ground distance from the foot at which a ray of the given
 // azimuth (clockwise from north) first crosses the ring.
